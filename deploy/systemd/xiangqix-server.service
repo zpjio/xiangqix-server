@@ -1,0 +1,25 @@
+[Unit]
+Description=XiangqiX Cloud & Sync API Server
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=xqs
+Group=xqs
+EnvironmentFile=/etc/xiangqix/server.env
+ExecStart=/usr/local/bin/xiangqix-server
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=xiangqix-server
+
+[Install]
+WantedBy=multi-user.target

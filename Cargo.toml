@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xqs_domain",
+    "crates/xqs_api",
+]
+
+[workspace.package]
+edition = "2021"
+license = "LicenseRef-Proprietary"
+publish = false

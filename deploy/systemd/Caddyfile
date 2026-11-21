@@ -1,0 +1,44 @@
+# Once xiangqix.com ICP filing is approved:
+# 1. Uncomment the api.xiangqix.com block below.
+# 2. Comment out or remove the temporary :80 block.
+# 3. Run: caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+
+# api.xiangqix.com {
+# 	encode gzip zstd
+#
+# 	request_body {
+# 		max_size 8MB
+# 	}
+#
+# 	header {
+# 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+# 		X-Content-Type-Options "nosniff"
+# 		X-Frame-Options "DENY"
+# 		Referrer-Policy "strict-origin-when-cross-origin"
+# 		-Server
+# 	}
+#
+# 	reverse_proxy 127.0.0.1:8080 {
+# 		header_up X-Real-IP {remote_host}
+# 	}
+# }
+
+# Pre-ICP HTTP staging endpoint (ECS IP access while domain ICP filing is pending)
+:80 {
+	encode gzip zstd
+
+	request_body {
+		max_size 8MB
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+}

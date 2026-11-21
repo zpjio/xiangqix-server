@@ -1,0 +1,33 @@
+# Wait until xiangqix.com ICP filing is approved before routing public domain traffic here.
+# Caddy automatically provisions and renews Let's Encrypt HTTPS certificates for api.xiangqix.com.
+
+api.xiangqix.com {
+	encode gzip zstd
+
+	request_body {
+		max_size 8MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy api:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+# Pre-ICP staging fallback (HTTP on ECS IP only; remove or comment out once ICP is approved):
+# :80 {
+# 	encode gzip zstd
+# 	request_body {
+# 		max_size 8MB
+# 	}
+# 	reverse_proxy api:8080 {
+# 		header_up X-Real-IP {remote_host}
+# 	}
+# }

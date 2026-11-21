@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: xiangqix-postgres
+    environment:
+      POSTGRES_USER: xqs
+      POSTGRES_PASSWORD: xqs
+      POSTGRES_DB: xqs
+    ports:
+      - "5432:5432"
+    volumes:
+      - xqs_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xqs -d xqs"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: xiangqix-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - xqs_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  xqs_pg_data:
+  xqs_redis_data:

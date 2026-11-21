@@ -1,0 +1,211 @@
+//! Environment configuration for `xiangqix-server`.
+
+use xq_sync_proto::{MetaFeatureFlags, MetaMinClientVersions};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub bind_addr: String,
+    pub database_url: String,
+    pub redis_url: String,
+    pub auto_migrate: bool,
+    pub log_json: bool,
+    pub cors_origins: Vec<String>,
+    pub cors_allow_any: bool,
+    pub jwt_private_key_hex: Option<String>,
+    pub jwt_issuer: String,
+    pub access_ttl_sec: u64,
+    pub refresh_ttl_days: i64,
+    pub allow_dev_auth: bool,
+    pub wx_appid: Option<String>,
+    pub wx_secret: Option<String>,
+    pub wx_qr_page: String,
+    pub wx_env_version: String,
+    pub smtp_host: Option<String>,
+    pub smtp_port: u16,
+    pub smtp_user: Option<String>,
+    pub smtp_pass: Option<String>,
+    pub smtp_from: Option<String>,
+    pub features: MetaFeatureFlags,
+    pub min_client_versions: MetaMinClientVersions,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            bind_addr: "0.0.0.0:8080".to_string(),
+            database_url: "postgres://xqs:xqs@localhost:5432/xqs".to_string(),
+            redis_url: "memory://".to_string(),
+            auto_migrate: false,
+            log_json: false,
+            cors_origins: Vec::new(),
+            cors_allow_any: false,
+            jwt_private_key_hex: None,
+            jwt_issuer: "xiangqix-server".to_string(),
+            access_ttl_sec: 900,
+            refresh_ttl_days: 30,
+            allow_dev_auth: false,
+            wx_appid: None,
+            wx_secret: None,
+            wx_qr_page: "pages/qr-confirm/index".to_string(),
+            wx_env_version: "release".to_string(),
+            smtp_host: None,
+            smtp_port: 465,
+            smtp_user: None,
+            smtp_pass: None,
+            smtp_from: None,
+            features: MetaFeatureFlags {
+                sync_enabled: true,
+                ..MetaFeatureFlags::default()
+            },
+            min_client_versions: MetaMinClientVersions {
+                desktop: "1.0.0".to_string(),
+                weapp: "1.0.0".to_string(),
+                h5: "1.0.0".to_string(),
+            },
+        }
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let mut cfg = Self {
+            redis_url: "redis://localhost:6379".to_string(),
+            ..Self::default()
+        };
+
+        if let Some(v) = env_non_empty("XQS_BIND") {
+            cfg.bind_addr = v;
+        }
+        if let Some(v) = env_non_empty("DATABASE_URL") {
+            cfg.database_url = v;
+        }
+        if let Some(v) = env_non_empty("REDIS_URL") {
+            cfg.redis_url = v;
+        }
+        cfg.auto_migrate = env_bool("XQS_AUTO_MIGRATE", cfg.auto_migrate);
+        cfg.log_json = matches!(
+            std::env::var("XQS_LOG_FORMAT").as_deref(),
+            Ok("json") | Ok("JSON")
+        );
+        if let Ok(v) = std::env::var("XQS_CORS_ORIGINS") {
+            cfg.cors_origins = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+        }
+        cfg.cors_allow_any = env_bool("XQS_CORS_ALLOW_ANY", false);
+
+        cfg.jwt_private_key_hex = env_non_empty("XQS_JWT_PRIVATE_KEY_HEX");
+        if let Some(v) = env_non_empty("XQS_JWT_ISSUER") {
+            cfg.jwt_issuer = v;
+        }
+        if let Some(v) = env_u64("XQS_ACCESS_TTL_SEC") {
+            cfg.access_ttl_sec = v.max(60);
+        }
+        if let Some(v) = env_i64("XQS_REFRESH_TTL_DAYS") {
+            cfg.refresh_ttl_days = v.max(1);
+        }
+        cfg.allow_dev_auth = env_bool("XQS_ALLOW_DEV_AUTH", false);
+
+        cfg.wx_appid = env_non_empty("WX_APPID");
+        cfg.wx_secret = env_non_empty("WX_SECRET");
+        if let Some(v) = env_non_empty("WX_QR_PAGE") {
+            cfg.wx_qr_page = v;
+        }
+        if let Some(v) = env_non_empty("WX_ENV_VERSION") {
+            if matches!(v.as_str(), "release" | "trial" | "develop") {
+                cfg.wx_env_version = v;
+            }
+        }
+
+        cfg.smtp_host = env_non_empty("XQS_SMTP_HOST");
+        if let Some(p) = env_u64("XQS_SMTP_PORT") {
+            if let Ok(port) = u16::try_from(p) {
+                cfg.smtp_port = port;
+            }
+        }
+        cfg.smtp_user = env_non_empty("XQS_SMTP_USER");
+        cfg.smtp_pass = env_non_empty("XQS_SMTP_PASS");
+        cfg.smtp_from = env_non_empty("XQS_SMTP_FROM");
+
+        let wx_configured = cfg.wx_appid.is_some() && cfg.wx_secret.is_some();
+        let smtp_configured = cfg.smtp_host.is_some()
+            && cfg.smtp_user.is_some()
+            && cfg.smtp_pass.is_some()
+            && cfg.smtp_from.is_some();
+
+        cfg.features = MetaFeatureFlags {
+            sync_enabled: env_bool("XQS_FLAG_SYNC_ENABLED", true),
+            weapp_login_enabled: env_bool(
+                "XQS_FLAG_WEAPP_LOGIN_ENABLED",
+                wx_configured || cfg.allow_dev_auth,
+            ),
+            qr_weapp_login_enabled: env_bool(
+                "XQS_FLAG_QR_WEAPP_LOGIN_ENABLED",
+                wx_configured || cfg.allow_dev_auth,
+            ),
+            email_login_enabled: env_bool(
+                "XQS_FLAG_EMAIL_LOGIN_ENABLED",
+                smtp_configured || cfg.allow_dev_auth,
+            ),
+            sms_login_enabled: env_bool("XQS_FLAG_SMS_LOGIN_ENABLED", false),
+            redeem_ui_enabled: env_bool("XQS_FLAG_REDEEM_UI_ENABLED", false),
+            cloud_books_enabled: env_bool("XQS_FLAG_CLOUD_BOOKS_ENABLED", false),
+            vision_enabled: env_bool("XQS_FLAG_VISION_ENABLED", false),
+            login_nudges_enabled: env_bool("XQS_FLAG_LOGIN_NUDGES_ENABLED", false),
+        };
+
+        if let Some(v) = env_non_empty("XQS_MIN_DESKTOP_VERSION") {
+            cfg.min_client_versions.desktop = v;
+        }
+        if let Some(v) = env_non_empty("XQS_MIN_WEAPP_VERSION") {
+            cfg.min_client_versions.weapp = v;
+        }
+        if let Some(v) = env_non_empty("XQS_MIN_H5_VERSION") {
+            cfg.min_client_versions.h5 = v;
+        }
+
+        cfg
+    }
+
+    pub fn login_methods(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.features.weapp_login_enabled {
+            out.push("weapp".to_string());
+        }
+        if self.features.qr_weapp_login_enabled {
+            out.push("qr_weapp".to_string());
+        }
+        if self.features.email_login_enabled {
+            out.push("email".to_string());
+        }
+        if self.features.sms_login_enabled {
+            out.push("sms".to_string());
+        }
+        out
+    }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => default,
+    }
+}
+
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok()?.trim().parse::<u64>().ok()
+}
+
+fn env_i64(key: &str) -> Option<i64> {
+    std::env::var(key).ok()?.trim().parse::<i64>().ok()
+}

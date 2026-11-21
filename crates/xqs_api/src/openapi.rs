@@ -1,0 +1,107 @@
+//! OpenAPI 3.1 contract assembly for `xiangqix-server`.
+
+use utoipa::OpenApi;
+use xq_sync_proto::{
+    AuthResponse, BookmarkPayloadV1, DeviceInfo, DevicesResponse, EmailSendRequest,
+    EmailVerifyRequest, EntitlementsResponse, EntityType, FolderPayloadV1, GamePayloadV1,
+    HealthResponse, KvPayloadV1, LogoutRequest, MetaFeatureFlags, MetaMinClientVersions,
+    MetaResponse, MistakeCardPayloadV1, MistakeReviewState, Mutation, MutationOp, MutationResult,
+    MutationStatus, OtpSendResponse, PlanFeaturesDto, Platform, PrefPayloadV1, ProblemDetails,
+    PullMode, PullQuery, PullResponse, PushRequest, PushResponse, QrTicketConfirmRequest,
+    QrTicketCreateRequest, QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse,
+    QrTicketStatus, RedeemRequest, RedeemResponse, RefreshRequest, SmsSendRequest,
+    SmsVerifyRequest, StoredState, SyncRecord, TokenPair, UpdateProfileRequest, UsageDto,
+    UserProfile, WeappLoginRequest,
+};
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "XiangqiX Cloud & Sync API",
+        version = "1.0.0",
+        description = "Multi-platform account, entitlement, and delta sync contract for xiangqix desktop and xiangqix-mobile."
+    ),
+    paths(
+        crate::routes::meta::healthz,
+        crate::routes::meta::readyz,
+        crate::routes::meta::v1_meta,
+        crate::routes::auth::weapp_login,
+        crate::routes::auth::create_qr_ticket,
+        crate::routes::auth::poll_qr_ticket,
+        crate::routes::auth::preview_qr_ticket,
+        crate::routes::auth::confirm_qr_ticket,
+        crate::routes::auth::email_send,
+        crate::routes::auth::email_verify,
+        crate::routes::auth::sms_send,
+        crate::routes::auth::sms_verify,
+        crate::routes::auth::refresh,
+        crate::routes::auth::logout,
+        crate::routes::account::get_me,
+        crate::routes::account::patch_me,
+        crate::routes::account::get_devices,
+        crate::routes::account::delete_device,
+        crate::routes::account::get_entitlements,
+        crate::routes::account::redeem_code,
+        crate::routes::sync::push_mutations,
+        crate::routes::sync::pull_records,
+        crate::routes::sync::get_record,
+    ),
+    components(schemas(
+        EntityType,
+        MutationOp,
+        MutationStatus,
+        PullMode,
+        Platform,
+        QrTicketStatus,
+        Mutation,
+        PushRequest,
+        MutationResult,
+        PushResponse,
+        SyncRecord,
+        PullQuery,
+        PullResponse,
+        StoredState,
+        GamePayloadV1,
+        FolderPayloadV1,
+        BookmarkPayloadV1,
+        MistakeReviewState,
+        MistakeCardPayloadV1,
+        PrefPayloadV1,
+        KvPayloadV1,
+        ProblemDetails,
+        DeviceInfo,
+        DevicesResponse,
+        TokenPair,
+        UserProfile,
+        UpdateProfileRequest,
+        AuthResponse,
+        WeappLoginRequest,
+        QrTicketCreateRequest,
+        QrTicketCreateResponse,
+        QrTicketPollResponse,
+        QrTicketPreviewResponse,
+        QrTicketConfirmRequest,
+        EmailSendRequest,
+        EmailVerifyRequest,
+        SmsSendRequest,
+        SmsVerifyRequest,
+        OtpSendResponse,
+        RefreshRequest,
+        LogoutRequest,
+        PlanFeaturesDto,
+        UsageDto,
+        EntitlementsResponse,
+        RedeemRequest,
+        RedeemResponse,
+        MetaFeatureFlags,
+        MetaMinClientVersions,
+        MetaResponse,
+        HealthResponse,
+    ))
+)]
+pub struct ApiDoc;
+
+/// Renders the OpenAPI document deterministically for `openapi/openapi.json` and `/openapi.json`.
+pub fn openapi_value() -> serde_json::Value {
+    serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI spec")
+}

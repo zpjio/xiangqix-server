@@ -1,0 +1,2558 @@
+{
+  "components": {
+    "schemas": {
+      "AuthResponse": {
+        "description": "Unified auth completion payload.",
+        "properties": {
+          "sessionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/TokenPair"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserProfile"
+          }
+        },
+        "required": [
+          "user",
+          "tokens",
+          "sessionId"
+        ],
+        "type": "object"
+      },
+      "BookmarkPayloadV1": {
+        "description": "Bookmark payload (`entity_type = \"bookmark\"`).",
+        "properties": {
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "entityType": {
+            "type": "string"
+          },
+          "fen": {
+            "type": "string"
+          },
+          "folder": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "targetRef": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entityType",
+          "targetRef",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "DeviceInfo": {
+        "description": "Registered device/session metadata.",
+        "properties": {
+          "appVersion": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "lastSeenAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          },
+          "sessionId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "deviceId",
+          "deviceName",
+          "platform",
+          "appVersion"
+        ],
+        "type": "object"
+      },
+      "DevicesResponse": {
+        "description": "Active devices list (`GET /v1/me/devices`).",
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/DeviceInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "type": "object"
+      },
+      "EmailSendRequest": {
+        "description": "Email OTP send request.",
+        "properties": {
+          "captchaTicket": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "email": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "EmailVerifyRequest": {
+        "description": "Email OTP verification & login request.",
+        "properties": {
+          "agreedLegalVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appVersion": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          }
+        },
+        "required": [
+          "email",
+          "code",
+          "deviceId",
+          "deviceName",
+          "platform",
+          "appVersion"
+        ],
+        "type": "object"
+      },
+      "EntitlementsResponse": {
+        "description": "Effective account plan, features, and live usage.",
+        "properties": {
+          "expiresAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "features": {
+            "$ref": "#/components/schemas/PlanFeaturesDto"
+          },
+          "planCode": {
+            "type": "string"
+          },
+          "planName": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageDto"
+          }
+        },
+        "required": [
+          "planCode",
+          "planName",
+          "features",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "EntityType": {
+        "description": "Synced entity category.",
+        "enum": [
+          "game",
+          "folder",
+          "bookmark",
+          "mistake_card",
+          "pref",
+          "kv"
+        ],
+        "type": "string"
+      },
+      "FolderPayloadV1": {
+        "description": "Custom library folder payload (`entity_type = \"folder\"`).",
+        "properties": {
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sortOrder": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "GamePayloadV1": {
+        "description": "Canonical game payload exchanged across desktop and mobile (`entity_type = \"game\"`).",
+        "properties": {
+          "conflictOf": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ext": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "folderIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pgn": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "review": {},
+          "source": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pgn",
+          "fingerprint",
+          "source",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "description": "Liveness / readiness check response.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          },
+          "timestampMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "service",
+          "version",
+          "timestampMs"
+        ],
+        "type": "object"
+      },
+      "KvPayloadV1": {
+        "description": "Namespaced key-value training progress payload (`entity_type = \"kv\"`).",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "value": {}
+        },
+        "required": [
+          "namespace",
+          "key",
+          "value"
+        ],
+        "type": "object"
+      },
+      "LogoutRequest": {
+        "description": "Logout request.",
+        "properties": {
+          "allDevices": {
+            "type": "boolean"
+          },
+          "refreshToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MetaFeatureFlags": {
+        "description": "Remote feature switches exposed via `/v1/meta`.",
+        "properties": {
+          "cloudBooksEnabled": {
+            "type": "boolean"
+          },
+          "emailLoginEnabled": {
+            "type": "boolean"
+          },
+          "loginNudgesEnabled": {
+            "type": "boolean"
+          },
+          "qrWeappLoginEnabled": {
+            "type": "boolean"
+          },
+          "redeemUiEnabled": {
+            "type": "boolean"
+          },
+          "smsLoginEnabled": {
+            "type": "boolean"
+          },
+          "syncEnabled": {
+            "type": "boolean"
+          },
+          "visionEnabled": {
+            "type": "boolean"
+          },
+          "weappLoginEnabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "syncEnabled",
+          "weappLoginEnabled",
+          "qrWeappLoginEnabled",
+          "emailLoginEnabled",
+          "smsLoginEnabled",
+          "redeemUiEnabled",
+          "cloudBooksEnabled",
+          "visionEnabled",
+          "loginNudgesEnabled"
+        ],
+        "type": "object"
+      },
+      "MetaMinClientVersions": {
+        "description": "Minimum supported client version per platform.",
+        "properties": {
+          "desktop": {
+            "type": "string"
+          },
+          "h5": {
+            "type": "string"
+          },
+          "weapp": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "desktop",
+          "weapp",
+          "h5"
+        ],
+        "type": "object"
+      },
+      "MetaResponse": {
+        "description": "Server metadata & capability discovery payload.",
+        "properties": {
+          "apiVersion": {
+            "type": "string"
+          },
+          "features": {
+            "$ref": "#/components/schemas/MetaFeatureFlags"
+          },
+          "loginMethods": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "minClientVersions": {
+            "$ref": "#/components/schemas/MetaMinClientVersions"
+          },
+          "protocolVersion": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "serverTimeMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "service": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "apiVersion",
+          "protocolVersion",
+          "loginMethods",
+          "minClientVersions",
+          "features",
+          "serverTimeMs"
+        ],
+        "type": "object"
+      },
+      "MistakeCardPayloadV1": {
+        "description": "Mistake card payload (`entity_type = \"mistake_card\"`).",
+        "properties": {
+          "badMoveNotation": {
+            "type": "string"
+          },
+          "badMoveUci": {
+            "type": "string"
+          },
+          "bestMoveNotation": {
+            "type": "string"
+          },
+          "bestMoveUci": {
+            "type": "string"
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "extra": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "fen": {
+            "type": "string"
+          },
+          "lossCp": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "openingTag": {
+            "type": "string"
+          },
+          "quality": {
+            "type": "string"
+          },
+          "review": {
+            "$ref": "#/components/schemas/MistakeReviewState"
+          },
+          "sourceGameId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceLabel": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fen",
+          "badMoveUci",
+          "bestMoveUci",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "MistakeReviewState": {
+        "description": "Spaced-repetition progress sub-document on a mistake card.",
+        "properties": {
+          "count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lastReviewedAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mastered": {
+            "type": "boolean"
+          },
+          "nextReviewAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reviewBox": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Mutation": {
+        "description": "Single client mutation pushed to `/v1/sync/push`.",
+        "properties": {
+          "baseVersion": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "clientUpdatedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "entityType": {
+            "$ref": "#/components/schemas/EntityType"
+          },
+          "mutationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "op": {
+            "$ref": "#/components/schemas/MutationOp"
+          },
+          "payload": {}
+        },
+        "required": [
+          "mutationId",
+          "entityType",
+          "entityId",
+          "baseVersion",
+          "op",
+          "clientUpdatedAt"
+        ],
+        "type": "object"
+      },
+      "MutationOp": {
+        "description": "Client mutation operation kind.",
+        "enum": [
+          "upsert",
+          "delete"
+        ],
+        "type": "string"
+      },
+      "MutationResult": {
+        "description": "Outcome of a single pushed mutation.",
+        "properties": {
+          "conflictRecord": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncRecord"
+              }
+            ]
+          },
+          "droppedFields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "entityType": {
+            "$ref": "#/components/schemas/EntityType"
+          },
+          "errorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errorDetail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "existingEntityId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mutationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "record": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncRecord"
+              }
+            ]
+          },
+          "serverVersion": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/MutationStatus"
+          }
+        },
+        "required": [
+          "mutationId",
+          "entityType",
+          "entityId",
+          "status"
+        ],
+        "type": "object"
+      },
+      "MutationStatus": {
+        "description": "Per-mutation outcome returned by `/v1/sync/push`.",
+        "enum": [
+          "applied",
+          "merged",
+          "conflict_copied",
+          "duplicate",
+          "superseded",
+          "rejected"
+        ],
+        "type": "string"
+      },
+      "OtpSendResponse": {
+        "description": "OTP send acknowledgement.",
+        "properties": {
+          "cooldownSec": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expiresInSec": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sent",
+          "cooldownSec",
+          "expiresInSec"
+        ],
+        "type": "object"
+      },
+      "PlanFeaturesDto": {
+        "description": "Plan feature limits returned in `/v1/me/entitlements`.",
+        "properties": {
+          "cloudBookChannel": {
+            "type": "string"
+          },
+          "maxDevices": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxSyncedGames": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshotDays": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "syncReview": {
+            "type": "boolean"
+          },
+          "visionDaily": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "maxSyncedGames",
+          "maxDevices",
+          "syncReview",
+          "cloudBookChannel",
+          "visionDaily",
+          "snapshotDays"
+        ],
+        "type": "object"
+      },
+      "Platform": {
+        "description": "Supported client platforms.",
+        "enum": [
+          "desktop-mac",
+          "desktop-win",
+          "desktop-linux",
+          "weapp",
+          "h5",
+          "ios",
+          "android"
+        ],
+        "type": "string"
+      },
+      "PrefPayloadV1": {
+        "description": "Allowlisted appearance preference payload (`entity_type = \"pref\"`).",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {}
+        },
+        "required": [
+          "key",
+          "value"
+        ],
+        "type": "object"
+      },
+      "ProblemDetails": {
+        "description": "RFC 9457 `application/problem+json` error payload.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code"
+        ],
+        "type": "object"
+      },
+      "PullMode": {
+        "description": "Pull payload verbosity mode.",
+        "enum": [
+          "full",
+          "summary"
+        ],
+        "type": "string"
+      },
+      "PullQuery": {
+        "description": "Query parameters for `/v1/sync/pull`.",
+        "properties": {
+          "cursor": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "limit": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/PullMode"
+          }
+        },
+        "type": "object"
+      },
+      "PullResponse": {
+        "description": "Incremental pull response.",
+        "properties": {
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/SyncRecord"
+            },
+            "type": "array"
+          },
+          "serverTimeMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "records",
+          "nextCursor",
+          "hasMore",
+          "serverTimeMs"
+        ],
+        "type": "object"
+      },
+      "PushRequest": {
+        "description": "Batch push request.",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "mutations": {
+            "items": {
+              "$ref": "#/components/schemas/Mutation"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "deviceId",
+          "mutations"
+        ],
+        "type": "object"
+      },
+      "PushResponse": {
+        "description": "Batch push response.",
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/MutationResult"
+            },
+            "type": "array"
+          },
+          "serverSeq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "serverTimeMs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "results",
+          "serverSeq",
+          "serverTimeMs"
+        ],
+        "type": "object"
+      },
+      "QrTicketConfirmRequest": {
+        "description": "Confirmation sent from WeChat Mini Program after scanning the desktop QR code.",
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "weappCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "approve"
+        ],
+        "type": "object"
+      },
+      "QrTicketCreateRequest": {
+        "description": "Request from desktop/Web to mint a Mini Program QR login ticket.",
+        "properties": {
+          "appVersion": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          }
+        },
+        "required": [
+          "deviceId",
+          "deviceName",
+          "platform",
+          "appVersion"
+        ],
+        "type": "object"
+      },
+      "QrTicketCreateResponse": {
+        "description": "Ticket info and Mini Program QR image URL returned to desktop/Web.",
+        "properties": {
+          "expiresAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "pollSecret": {
+            "type": "string"
+          },
+          "qrImageUrl": {
+            "type": "string"
+          },
+          "scene": {
+            "type": "string"
+          },
+          "ticketId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticketId",
+          "pollSecret",
+          "qrImageUrl",
+          "scene",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "QrTicketPollResponse": {
+        "description": "Long-poll response for a desktop/Web QR ticket.",
+        "properties": {
+          "auth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AuthResponse"
+              }
+            ]
+          },
+          "expiresAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/QrTicketStatus"
+          },
+          "ticketId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticketId",
+          "status",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "QrTicketPreviewResponse": {
+        "description": "Device summary shown inside the Mini Program confirmation page before approving login.",
+        "properties": {
+          "appVersion": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          },
+          "status": {
+            "$ref": "#/components/schemas/QrTicketStatus"
+          },
+          "ticketId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticketId",
+          "status",
+          "deviceName",
+          "platform",
+          "appVersion",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "QrTicketStatus": {
+        "description": "QR login ticket lifecycle state.",
+        "enum": [
+          "pending",
+          "scanned",
+          "approved",
+          "rejected",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "RedeemRequest": {
+        "description": "Membership / early-bird code redemption request.",
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "RedeemResponse": {
+        "description": "Redemption result.",
+        "properties": {
+          "expiresAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "planCode": {
+            "type": "string"
+          },
+          "redeemed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "redeemed",
+          "planCode"
+        ],
+        "type": "object"
+      },
+      "RefreshRequest": {
+        "description": "Refresh token rotation request.",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "refreshToken": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "refreshToken",
+          "deviceId"
+        ],
+        "type": "object"
+      },
+      "SmsSendRequest": {
+        "description": "Phone SMS OTP send request.",
+        "properties": {
+          "captchaTicket": {
+            "type": "string"
+          },
+          "phone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "phone",
+          "captchaTicket"
+        ],
+        "type": "object"
+      },
+      "SmsVerifyRequest": {
+        "description": "Phone SMS OTP verification & login request.",
+        "properties": {
+          "agreedLegalVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appVersion": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "phone": {
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          }
+        },
+        "required": [
+          "phone",
+          "code",
+          "deviceId",
+          "deviceName",
+          "platform",
+          "appVersion"
+        ],
+        "type": "object"
+      },
+      "StoredState": {
+        "description": "Existing server row snapshot supplied to `policy::resolve`.",
+        "properties": {
+          "clientUpdatedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "entityType": {
+            "$ref": "#/components/schemas/EntityType"
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload": {},
+          "payloadHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverVersion": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entityType",
+          "entityId",
+          "serverVersion",
+          "deleted",
+          "clientUpdatedAt",
+          "deviceId"
+        ],
+        "type": "object"
+      },
+      "SyncRecord": {
+        "description": "Canonical server record returned in pull and push responses.",
+        "properties": {
+          "clientUpdatedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "entityType": {
+            "$ref": "#/components/schemas/EntityType"
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload": {},
+          "payloadBytes": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payloadHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schemaVersion": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "serverVersion": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entityType",
+          "entityId",
+          "serverVersion",
+          "schemaVersion",
+          "deleted",
+          "clientUpdatedAt",
+          "deviceId"
+        ],
+        "type": "object"
+      },
+      "TokenPair": {
+        "description": "Access + refresh token pair returned by auth endpoints.",
+        "properties": {
+          "accessToken": {
+            "type": "string"
+          },
+          "expiresInSec": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refreshToken": {
+            "type": "string"
+          },
+          "tokenType": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accessToken",
+          "refreshToken",
+          "expiresInSec",
+          "tokenType"
+        ],
+        "type": "object"
+      },
+      "UpdateProfileRequest": {
+        "description": "Profile update request (`PATCH /v1/me`).",
+        "properties": {
+          "avatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UsageDto": {
+        "description": "Current usage counters against plan limits.",
+        "properties": {
+          "activeDevices": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "syncedGames": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visionUsedToday": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "syncedGames",
+          "activeDevices",
+          "visionUsedToday"
+        ],
+        "type": "object"
+      },
+      "UserProfile": {
+        "description": "Public profile summary for the authenticated user.",
+        "properties": {
+          "avatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "nickname": {
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "syncSeq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "userId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "userId",
+          "nickname",
+          "syncSeq",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "WeappLoginRequest": {
+        "description": "WeChat Mini Program `wx.login` exchange request.",
+        "properties": {
+          "agreedLegalVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appVersion": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "deviceId",
+          "deviceName",
+          "appVersion"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Multi-platform account, entitlement, and delta sync contract for xiangqix desktop and xiangqix-mobile.",
+    "license": {
+      "identifier": "LicenseRef-Proprietary",
+      "name": "LicenseRef-Proprietary"
+    },
+    "title": "XiangqiX Cloud & Sync API",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service process is alive"
+          }
+        },
+        "summary": "Process liveness probe.",
+        "tags": [
+          "Meta"
+        ]
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Dependencies ready"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Database or Redis unavailable"
+          }
+        },
+        "summary": "Dependency readiness probe (`SELECT 1` on PostgreSQL + ephemeral/Redis ping).",
+        "tags": [
+          "Meta"
+        ]
+      }
+    },
+    "/v1/auth/email/send": {
+      "post": {
+        "operationId": "email_send",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmailSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OtpSendResponse"
+                }
+              }
+            },
+            "description": "Email OTP dispatched"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid email format"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Cooldown or daily rate limit exceeded"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Email login disabled or SMTP error"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/email/verify": {
+      "post": {
+        "operationId": "email_verify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmailVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthResponse"
+                }
+              }
+            },
+            "description": "Email OTP verified"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid or expired OTP"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Device limit exceeded"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogoutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Session revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/qr/tickets": {
+      "post": {
+        "operationId": "create_qr_ticket",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QrTicketCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QrTicketCreateResponse"
+                }
+              }
+            },
+            "description": "Mini Program QR login ticket minted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid device request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "QR login disabled or WeChat unavailable"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/qr/tickets/{id}": {
+      "get": {
+        "operationId": "poll_qr_ticket",
+        "parameters": [
+          {
+            "description": "QR ticket UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pollSecret",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QrTicketPollResponse"
+                }
+              }
+            },
+            "description": "QR ticket state or approved auth tokens"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid pollSecret"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ticket not found or expired"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/qr/tickets/{id}/confirm": {
+      "post": {
+        "operationId": "confirm_qr_ticket",
+        "parameters": [
+          {
+            "description": "QR ticket UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QrTicketConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QrTicketPollResponse"
+                }
+              }
+            },
+            "description": "Ticket confirmation recorded"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ticket not found or expired"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ticket already consumed or device limit exceeded"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/qr/tickets/{id}/preview": {
+      "get": {
+        "operationId": "preview_qr_ticket",
+        "parameters": [
+          {
+            "description": "QR ticket UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QrTicketPreviewResponse"
+                }
+              }
+            },
+            "description": "Target device summary for Mini Program confirmation screen"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ticket not found or expired"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/refresh": {
+      "post": {
+        "operationId": "refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenPair"
+                }
+              }
+            },
+            "description": "Rotated token pair"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid, expired, or reused refresh token"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/sms/send": {
+      "post": {
+        "operationId": "sms_send",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SmsSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OtpSendResponse"
+                }
+              }
+            },
+            "description": "SMS OTP dispatched"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "SMS provider not yet wired"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "SMS login disabled"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/sms/verify": {
+      "post": {
+        "operationId": "sms_verify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SmsVerifyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthResponse"
+                }
+              }
+            },
+            "description": "SMS OTP verified"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "SMS provider not yet wired"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "SMS login disabled"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/auth/weapp/login": {
+      "post": {
+        "operationId": "weapp_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WeappLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthResponse"
+                }
+              }
+            },
+            "description": "WeChat Mini Program session issued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "WeChat rejected code"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Active device limit reached"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Provider unavailable or disabled"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/v1/me": {
+      "get": {
+        "operationId": "get_me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            },
+            "description": "Authenticated user profile"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      },
+      "patch": {
+        "operationId": "patch_me",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            },
+            "description": "Updated user profile"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid profile update"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/me/devices": {
+      "get": {
+        "operationId": "get_devices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicesResponse"
+                }
+              }
+            },
+            "description": "Active logged-in devices"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/me/devices/{session_id}": {
+      "delete": {
+        "operationId": "delete_device",
+        "parameters": [
+          {
+            "description": "Device session UUID to revoke",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Device session revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Session not found"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/me/entitlements": {
+      "get": {
+        "operationId": "get_entitlements",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntitlementsResponse"
+                }
+              }
+            },
+            "description": "Effective plan limits and usage counters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Entitlements"
+        ]
+      }
+    },
+    "/v1/meta": {
+      "get": {
+        "operationId": "v1_meta",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaResponse"
+                }
+              }
+            },
+            "description": "Runtime capabilities and feature flags"
+          }
+        },
+        "summary": "Client capability discovery, feature flags, and minimum supported versions.",
+        "tags": [
+          "Meta"
+        ]
+      }
+    },
+    "/v1/redeem": {
+      "post": {
+        "operationId": "redeem_code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RedeemResponse"
+                }
+              }
+            },
+            "description": "Code redeemed"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Code redemption is scheduled for Phase 2"
+          }
+        },
+        "tags": [
+          "Entitlements"
+        ]
+      }
+    },
+    "/v1/sync/pull": {
+      "get": {
+        "operationId": "pull_records",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/components/schemas/PullMode"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullResponse"
+                }
+              }
+            },
+            "description": "Incremental sync records"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Sync temporarily disabled"
+          }
+        },
+        "tags": [
+          "Sync"
+        ]
+      }
+    },
+    "/v1/sync/push": {
+      "post": {
+        "operationId": "push_mutations",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushResponse"
+                }
+              }
+            },
+            "description": "Batch mutation outcomes"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid batch or deviceId"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Sync temporarily disabled"
+          }
+        },
+        "tags": [
+          "Sync"
+        ]
+      }
+    },
+    "/v1/sync/records/{entity_type}/{entity_id}": {
+      "get": {
+        "operationId": "get_record",
+        "parameters": [
+          {
+            "description": "Entity type",
+            "in": "path",
+            "name": "entity_type",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/EntityType"
+            }
+          },
+          {
+            "description": "Entity ID",
+            "in": "path",
+            "name": "entity_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncRecord"
+                }
+              }
+            },
+            "description": "Full single sync record"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid entityId"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Record not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Sync temporarily disabled"
+          }
+        },
+        "tags": [
+          "Sync"
+        ]
+      }
+    }
+  }
+}

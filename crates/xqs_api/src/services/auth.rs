@@ -1,0 +1,1213 @@
+//! Authentication, token rotation with reuse detection, QR Mini Program login, and Email OTP.
+
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rand::rngs::OsRng;
+use rand::{Rng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+use xq_sync_proto::{
+    validate_entity_id, AuthResponse, DeviceInfo, EmailVerifyRequest, LogoutRequest,
+    OtpSendResponse, Platform, QrTicketConfirmRequest, QrTicketCreateRequest,
+    QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse, QrTicketStatus,
+    RefreshRequest, TokenPair, UpdateProfileRequest, UserProfile, WeappLoginRequest,
+};
+
+use crate::config::Config;
+use crate::error::ApiError;
+use crate::jwt::{generate_refresh_token, hash_refresh_token, sha256_hex, JwtKeys};
+use crate::services::entitlements::{count_active_devices, load_effective_entitlement};
+use crate::state::AppState;
+
+const QR_TICKET_TTL_SEC: u64 = 120;
+const QR_POLL_WAIT_SEC: u64 = 25;
+const EMAIL_OTP_TTL_SEC: u64 = 600;
+const EMAIL_COOLDOWN_SEC: u64 = 60;
+const EMAIL_MAX_ATTEMPTS: u32 = 5;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QrTicketRecord {
+    ticket_id: Uuid,
+    poll_secret_hash: String,
+    device_id: String,
+    device_name: String,
+    platform: Platform,
+    app_version: String,
+    status: QrTicketStatus,
+    expires_at: i64,
+    auth: Option<AuthResponse>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredEmailOtp {
+    code_hash: String,
+    attempts: u32,
+}
+
+fn qr_ticket_key(ticket_id: Uuid) -> String {
+    format!("qr:ticket:{ticket_id}")
+}
+
+fn sanitize_device_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    validate_entity_id(trimmed).map_err(|msg| ApiError::bad_request("invalid_device_id", msg))?;
+    Ok(trimmed.to_string())
+}
+
+fn normalize_email(raw: &str) -> Result<String, ApiError> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.len() < 3 || email.len() > 254 || email.chars().any(char::is_whitespace) {
+        return Err(ApiError::bad_request(
+            "invalid_email",
+            "email address format is invalid",
+        ));
+    }
+    let mut parts = email.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    if local.is_empty()
+        || domain.is_empty()
+        || parts.next().is_some()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err(ApiError::bad_request(
+            "invalid_email",
+            "email address format is invalid",
+        ));
+    }
+    Ok(email)
+}
+
+fn default_nickname_for_seed(seed: &str) -> String {
+    let tag = &sha256_hex(seed)[..4].to_ascii_uppercase();
+    format!("棋友{tag}")
+}
+
+async fn find_or_create_weapp_user(
+    tx: &mut Transaction<'_, Postgres>,
+    appid: &str,
+    openid: &str,
+    unionid: Option<&str>,
+    requested_nickname: Option<&str>,
+) -> Result<Uuid, ApiError> {
+    let weapp_uid = format!("{appid}:{openid}");
+
+    if let Some(row) = sqlx::query(
+        "SELECT user_id FROM identities WHERE provider = 'wechat_weapp' AND provider_uid = $1 FOR UPDATE",
+    )
+    .bind(&weapp_uid)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let user_id: Uuid = row.get("user_id");
+        sqlx::query(
+            "UPDATE identities SET last_used_at = now() WHERE provider = 'wechat_weapp' AND provider_uid = $1",
+        )
+        .bind(&weapp_uid)
+        .execute(&mut **tx)
+        .await?;
+
+        if let Some(uid) = unionid {
+            sqlx::query(
+                r#"
+                INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+                VALUES ($1, 'wechat_union', $2, $3, now())
+                ON CONFLICT (provider, provider_uid) DO UPDATE SET last_used_at = now()
+                "#,
+            )
+            .bind(user_id)
+            .bind(uid)
+            .bind(json!({ "appid": appid }))
+            .execute(&mut **tx)
+            .await?;
+        }
+
+        return Ok(user_id);
+    }
+
+    if let Some(uid) = unionid {
+        if let Some(row) = sqlx::query(
+            "SELECT user_id FROM identities WHERE provider = 'wechat_union' AND provider_uid = $1 FOR UPDATE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            let user_id: Uuid = row.get("user_id");
+            sqlx::query(
+                r#"
+                INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+                VALUES ($1, 'wechat_weapp', $2, $3, now())
+                ON CONFLICT (provider, provider_uid) DO UPDATE SET last_used_at = now()
+                "#,
+            )
+            .bind(user_id)
+            .bind(&weapp_uid)
+            .bind(json!({ "appid": appid }))
+            .execute(&mut **tx)
+            .await?;
+            return Ok(user_id);
+        }
+    }
+
+    let nickname = requested_nickname
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>())
+        .unwrap_or_else(|| default_nickname_for_seed(&weapp_uid));
+
+    let user_id: Uuid = sqlx::query_scalar("INSERT INTO users (nickname) VALUES ($1) RETURNING id")
+        .bind(&nickname)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+        VALUES ($1, 'wechat_weapp', $2, $3, now())
+        "#,
+    )
+    .bind(user_id)
+    .bind(&weapp_uid)
+    .bind(json!({ "appid": appid }))
+    .execute(&mut **tx)
+    .await?;
+
+    if let Some(uid) = unionid {
+        sqlx::query(
+            r#"
+            INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+            VALUES ($1, 'wechat_union', $2, $3, now())
+            ON CONFLICT (provider, provider_uid) DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(uid)
+        .bind(json!({ "appid": appid }))
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(user_id)
+}
+
+async fn find_or_create_email_user(
+    tx: &mut Transaction<'_, Postgres>,
+    email: &str,
+) -> Result<Uuid, ApiError> {
+    let email_uid = sha256_hex(email);
+    if let Some(row) = sqlx::query(
+        "SELECT user_id FROM identities WHERE provider = 'email' AND provider_uid = $1 FOR UPDATE",
+    )
+    .bind(&email_uid)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let user_id: Uuid = row.get("user_id");
+        sqlx::query(
+            "UPDATE identities SET last_used_at = now() WHERE provider = 'email' AND provider_uid = $1",
+        )
+        .bind(&email_uid)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(user_id);
+    }
+
+    let domain_mask = mask_email(email);
+    let nickname = default_nickname_for_seed(&email_uid);
+    let user_id: Uuid = sqlx::query_scalar("INSERT INTO users (nickname) VALUES ($1) RETURNING id")
+        .bind(&nickname)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+        VALUES ($1, 'email', $2, $3, now())
+        "#,
+    )
+    .bind(user_id)
+    .bind(&email_uid)
+    .bind(json!({ "mask": domain_mask }))
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(user_id)
+}
+
+fn mask_email(email: &str) -> String {
+    let mut parts = email.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    let prefix: String = local.chars().take(2).collect();
+    format!("{prefix}***@{domain}")
+}
+
+pub async fn load_user_profile_pool(pool: &PgPool, user_id: Uuid) -> Result<UserProfile, ApiError> {
+    let mut conn = pool.acquire().await?;
+    load_user_profile(&mut conn, user_id).await
+}
+
+pub async fn load_user_profile(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<UserProfile, ApiError> {
+    let user_row = sqlx::query(
+        "SELECT id, nickname, avatar_url, sync_seq, created_at FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| ApiError::not_found("user_not_found", "user does not exist"))?;
+
+    let providers: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT provider FROM identities WHERE user_id = $1 ORDER BY provider ASC",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let created_at: DateTime<Utc> = user_row.get("created_at");
+    Ok(UserProfile {
+        user_id: user_row.get("id"),
+        nickname: user_row.get("nickname"),
+        avatar_url: user_row.get("avatar_url"),
+        providers,
+        sync_seq: user_row.get("sync_seq"),
+        created_at: created_at.timestamp_millis(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn issue_session(
+    tx: &mut Transaction<'_, Postgres>,
+    jwt: &JwtKeys,
+    config: &Config,
+    user_id: Uuid,
+    device_id: &str,
+    device_name: &str,
+    platform: Platform,
+    app_version: &str,
+    login_provider: &str,
+) -> Result<AuthResponse, ApiError> {
+    let now = Utc::now();
+    let status: String = sqlx::query_scalar("SELECT status FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    if status != "active" {
+        return Err(ApiError::forbidden(
+            "account_disabled",
+            format!("account is in '{status}' state"),
+        ));
+    }
+
+    let existing_for_device: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL AND expires_at > $3 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let active_devices = count_active_devices(&mut **tx, user_id, now).await?;
+    let ent = load_effective_entitlement(tx, user_id, now).await?;
+    xqs_domain::check_device_quota(active_devices, existing_for_device.is_some(), &ent.features)?;
+
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = $3, revoke_reason = 'relogin' WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let session_id = Uuid::new_v4();
+    let family_id = Uuid::new_v4();
+    let (refresh_token, refresh_hash) = generate_refresh_token();
+    let refresh_expires_at = now + ChronoDuration::days(config.refresh_ttl_days);
+    let clean_device_name: String = device_name.trim().chars().take(64).collect();
+    let clean_app_version: String = app_version.trim().chars().take(32).collect();
+
+    sqlx::query(
+        r#"
+        INSERT INTO sessions (id, user_id, family_id, device_id, device_name, platform, app_version, refresh_token_hash, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "#,
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(family_id)
+    .bind(device_id)
+    .bind(&clean_device_name)
+    .bind(platform.as_str())
+    .bind(&clean_app_version)
+    .bind(refresh_hash.as_slice())
+    .bind(refresh_expires_at)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_log (user_id, actor, action, detail) VALUES ($1, $2, 'login', $3)",
+    )
+    .bind(user_id)
+    .bind(format!("user:{user_id}"))
+    .bind(json!({
+        "provider": login_provider,
+        "platform": platform.as_str(),
+        "deviceId": device_id,
+        "sessionId": session_id,
+    }))
+    .execute(&mut **tx)
+    .await?;
+
+    let access_token = jwt
+        .sign_access_token(user_id, session_id, now.timestamp())
+        .map_err(ApiError::internal)?;
+
+    let user = load_user_profile(tx, user_id).await?;
+
+    Ok(AuthResponse {
+        user,
+        tokens: TokenPair {
+            access_token,
+            refresh_token,
+            expires_in_sec: jwt.access_ttl_sec,
+            token_type: "Bearer".to_string(),
+        },
+        session_id,
+    })
+}
+
+pub async fn weapp_login(
+    state: &AppState,
+    req: WeappLoginRequest,
+) -> Result<AuthResponse, ApiError> {
+    if !state.config.features.weapp_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "weapp_login_disabled",
+            "WeChat Mini Program login is currently disabled",
+        ));
+    }
+
+    let device_id = sanitize_device_id(&req.device_id)?;
+    let wx = state.wechat.code2session(&req.code).await?;
+
+    let mut tx = state.db.begin().await?;
+    let user_id = find_or_create_weapp_user(
+        &mut tx,
+        &wx.appid,
+        &wx.openid,
+        wx.unionid.as_deref(),
+        req.nickname.as_deref(),
+    )
+    .await?;
+
+    let auth = issue_session(
+        &mut tx,
+        &state.jwt,
+        &state.config,
+        user_id,
+        &device_id,
+        &req.device_name,
+        Platform::Weapp,
+        &req.app_version,
+        "wechat_weapp",
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(auth)
+}
+
+pub async fn create_qr_ticket(
+    state: &AppState,
+    req: QrTicketCreateRequest,
+) -> Result<QrTicketCreateResponse, ApiError> {
+    if !state.config.features.qr_weapp_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "qr_login_disabled",
+            "Mini Program QR login is currently disabled",
+        ));
+    }
+
+    let device_id = sanitize_device_id(&req.device_id)?;
+    let ticket_id = Uuid::new_v4();
+    let scene = ticket_id.simple().to_string();
+
+    let mut secret_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut secret_bytes);
+    let poll_secret = format!("xqp_{}", URL_SAFE_NO_PAD.encode(secret_bytes));
+    let poll_secret_hash = sha256_hex(&poll_secret);
+
+    let qr_image_url = state
+        .wechat
+        .mint_qr_code_data_url(&scene, state.ephemeral.as_ref())
+        .await?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    let expires_at = now_ms + i64::try_from(QR_TICKET_TTL_SEC).unwrap_or(120) * 1000;
+
+    let record = QrTicketRecord {
+        ticket_id,
+        poll_secret_hash,
+        device_id,
+        device_name: req.device_name.trim().chars().take(64).collect(),
+        platform: req.platform,
+        app_version: req.app_version.trim().chars().take(32).collect(),
+        status: QrTicketStatus::Pending,
+        expires_at,
+        auth: None,
+    };
+
+    let serialized = serde_json::to_string(&record)
+        .map_err(|e| ApiError::internal(format!("serialize QR ticket: {e}")))?;
+    state
+        .ephemeral
+        .set_ex(&qr_ticket_key(ticket_id), &serialized, QR_TICKET_TTL_SEC)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(QrTicketCreateResponse {
+        ticket_id,
+        poll_secret,
+        qr_image_url,
+        scene,
+        expires_at,
+    })
+}
+
+pub async fn preview_qr_ticket(
+    state: &AppState,
+    ticket_id: Uuid,
+) -> Result<QrTicketPreviewResponse, ApiError> {
+    let key = qr_ticket_key(ticket_id);
+    let raw = state
+        .ephemeral
+        .get(&key)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::not_found("qr_ticket_not_found", "QR login ticket expired or unknown")
+        })?;
+
+    let mut ticket: QrTicketRecord = serde_json::from_str(&raw)
+        .map_err(|e| ApiError::internal(format!("parse QR ticket: {e}")))?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    if ticket.expires_at <= now_ms {
+        let _ = state.ephemeral.del(&key).await;
+        return Err(ApiError::not_found(
+            "qr_ticket_expired",
+            "QR login ticket has expired",
+        ));
+    }
+
+    if ticket.status == QrTicketStatus::Pending {
+        ticket.status = QrTicketStatus::Scanned;
+        let ttl_sec = u64::try_from(((ticket.expires_at - now_ms) / 1000).max(1)).unwrap_or(30);
+        let serialized = serde_json::to_string(&ticket)
+            .map_err(|e| ApiError::internal(format!("serialize QR ticket: {e}")))?;
+        state
+            .ephemeral
+            .set_ex(&key, &serialized, ttl_sec)
+            .await
+            .map_err(ApiError::internal)?;
+        let _ = state.qr_notify.send(ticket_id);
+    }
+
+    Ok(QrTicketPreviewResponse {
+        ticket_id: ticket.ticket_id,
+        status: ticket.status,
+        device_name: ticket.device_name,
+        platform: ticket.platform,
+        app_version: ticket.app_version,
+        expires_at: ticket.expires_at,
+    })
+}
+
+pub async fn confirm_qr_ticket(
+    state: &AppState,
+    ticket_id: Uuid,
+    authenticated_user_id: Option<Uuid>,
+    req: QrTicketConfirmRequest,
+) -> Result<QrTicketPollResponse, ApiError> {
+    if !state.config.features.qr_weapp_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "qr_login_disabled",
+            "Mini Program QR login is currently disabled",
+        ));
+    }
+
+    let key = qr_ticket_key(ticket_id);
+    let raw = state
+        .ephemeral
+        .get(&key)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::not_found("qr_ticket_not_found", "QR login ticket expired or unknown")
+        })?;
+
+    let mut ticket: QrTicketRecord = serde_json::from_str(&raw)
+        .map_err(|e| ApiError::internal(format!("parse QR ticket: {e}")))?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    if ticket.expires_at <= now_ms {
+        let _ = state.ephemeral.del(&key).await;
+        return Err(ApiError::not_found(
+            "qr_ticket_expired",
+            "QR login ticket has expired",
+        ));
+    }
+
+    if !matches!(
+        ticket.status,
+        QrTicketStatus::Pending | QrTicketStatus::Scanned
+    ) {
+        return Err(ApiError::conflict(
+            "qr_ticket_already_consumed",
+            "QR login ticket has already been finalized",
+        ));
+    }
+
+    let user_id = match authenticated_user_id {
+        Some(uid) => uid,
+        None => {
+            let code = req.weapp_code.as_deref().ok_or_else(|| {
+                ApiError::unauthorized(
+                    "missing_token",
+                    "Bearer token or weappCode is required to confirm QR login",
+                )
+            })?;
+            let wx = state.wechat.code2session(code).await?;
+            let mut tx = state.db.begin().await?;
+            let uid = find_or_create_weapp_user(
+                &mut tx,
+                &wx.appid,
+                &wx.openid,
+                wx.unionid.as_deref(),
+                None,
+            )
+            .await?;
+            tx.commit().await?;
+            uid
+        }
+    };
+
+    if !req.approve {
+        ticket.status = QrTicketStatus::Rejected;
+        ticket.auth = None;
+        let ttl_sec = u64::try_from(((ticket.expires_at - now_ms) / 1000).max(30)).unwrap_or(30);
+        let serialized = serde_json::to_string(&ticket)
+            .map_err(|e| ApiError::internal(format!("serialize QR ticket: {e}")))?;
+        state
+            .ephemeral
+            .set_ex(&key, &serialized, ttl_sec)
+            .await
+            .map_err(ApiError::internal)?;
+        let _ = state.qr_notify.send(ticket_id);
+        return Ok(QrTicketPollResponse {
+            ticket_id,
+            status: QrTicketStatus::Rejected,
+            expires_at: ticket.expires_at,
+            auth: None,
+        });
+    }
+
+    let mut tx = state.db.begin().await?;
+    let auth = issue_session(
+        &mut tx,
+        &state.jwt,
+        &state.config,
+        user_id,
+        &ticket.device_id,
+        &ticket.device_name,
+        ticket.platform,
+        &ticket.app_version,
+        "qr_weapp",
+    )
+    .await?;
+    tx.commit().await?;
+
+    ticket.status = QrTicketStatus::Approved;
+    ticket.auth = Some(auth);
+    let ttl_sec = u64::try_from(((ticket.expires_at - now_ms) / 1000).max(30)).unwrap_or(30);
+    let serialized = serde_json::to_string(&ticket)
+        .map_err(|e| ApiError::internal(format!("serialize QR ticket: {e}")))?;
+    state
+        .ephemeral
+        .set_ex(&key, &serialized, ttl_sec)
+        .await
+        .map_err(ApiError::internal)?;
+    let _ = state.qr_notify.send(ticket_id);
+
+    // Do not leak the desktop session's tokens back to the Mini Program caller.
+    Ok(QrTicketPollResponse {
+        ticket_id,
+        status: QrTicketStatus::Approved,
+        expires_at: ticket.expires_at,
+        auth: None,
+    })
+}
+
+pub async fn poll_qr_ticket(
+    state: &AppState,
+    ticket_id: Uuid,
+    poll_secret: &str,
+) -> Result<QrTicketPollResponse, ApiError> {
+    let key = qr_ticket_key(ticket_id);
+    let secret_hash = sha256_hex(poll_secret.trim());
+    let mut rx = state.qr_notify.subscribe();
+
+    let first_raw = state
+        .ephemeral
+        .get(&key)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::not_found("qr_ticket_not_found", "QR login ticket expired or unknown")
+        })?;
+
+    let first: QrTicketRecord = serde_json::from_str(&first_raw)
+        .map_err(|e| ApiError::internal(format!("parse QR ticket: {e}")))?;
+
+    if first.poll_secret_hash != secret_hash {
+        return Err(ApiError::unauthorized(
+            "invalid_poll_secret",
+            "pollSecret does not match ticket",
+        ));
+    }
+
+    let initial_status = first.status;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(QR_POLL_WAIT_SEC);
+
+    loop {
+        let Some(raw) = state
+            .ephemeral
+            .get(&key)
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            return Ok(QrTicketPollResponse {
+                ticket_id,
+                status: QrTicketStatus::Expired,
+                expires_at: Utc::now().timestamp_millis(),
+                auth: None,
+            });
+        };
+
+        let ticket: QrTicketRecord = serde_json::from_str(&raw)
+            .map_err(|e| ApiError::internal(format!("parse QR ticket: {e}")))?;
+
+        let now_ms = Utc::now().timestamp_millis();
+        if ticket.expires_at <= now_ms {
+            let _ = state.ephemeral.del(&key).await;
+            return Ok(QrTicketPollResponse {
+                ticket_id,
+                status: QrTicketStatus::Expired,
+                expires_at: ticket.expires_at,
+                auth: None,
+            });
+        }
+
+        if matches!(
+            ticket.status,
+            QrTicketStatus::Approved | QrTicketStatus::Rejected | QrTicketStatus::Expired
+        ) {
+            let _ = state.ephemeral.del(&key).await;
+            return Ok(QrTicketPollResponse {
+                ticket_id: ticket.ticket_id,
+                status: ticket.status,
+                expires_at: ticket.expires_at,
+                auth: ticket.auth,
+            });
+        }
+
+        if ticket.status != initial_status {
+            return Ok(QrTicketPollResponse {
+                ticket_id: ticket.ticket_id,
+                status: ticket.status,
+                expires_at: ticket.expires_at,
+                auth: None,
+            });
+        }
+
+        let now_instant = tokio::time::Instant::now();
+        if now_instant >= deadline {
+            return Ok(QrTicketPollResponse {
+                ticket_id: ticket.ticket_id,
+                status: ticket.status,
+                expires_at: ticket.expires_at,
+                auth: None,
+            });
+        }
+
+        let tick = tokio::time::sleep(Duration::from_millis(500).min(deadline - now_instant));
+        tokio::select! {
+            _ = tick => {}
+            recv = rx.recv() => {
+                if let Ok(changed_id) = recv {
+                    if changed_id != ticket_id {
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn email_send(
+    state: &AppState,
+    raw_email: &str,
+    client_ip: &str,
+) -> Result<OtpSendResponse, ApiError> {
+    if !state.config.features.email_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "email_login_disabled",
+            "Email OTP login is currently disabled",
+        ));
+    }
+
+    let email = normalize_email(raw_email)?;
+    let email_hash = sha256_hex(&email);
+
+    let cd_key = format!("rl:email:cd:{email_hash}");
+    if state
+        .ephemeral
+        .get(&cd_key)
+        .await
+        .map_err(ApiError::internal)?
+        .is_some()
+    {
+        return Err(ApiError::too_many_requests(
+            "otp_cooldown",
+            "please wait 60 seconds before requesting another verification code",
+        ));
+    }
+
+    let day_email_key = format!("rl:email:day:{email_hash}");
+    let email_count = state
+        .ephemeral
+        .incr_with_ttl(&day_email_key, 86_400)
+        .await
+        .map_err(ApiError::internal)?;
+    if email_count > 10 {
+        return Err(ApiError::too_many_requests(
+            "otp_rate_limited",
+            "daily verification code limit reached for this email",
+        ));
+    }
+
+    let ip_key = format!("rl:email:ip:{}", sha256_hex(client_ip));
+    let ip_count = state
+        .ephemeral
+        .incr_with_ttl(&ip_key, 86_400)
+        .await
+        .map_err(ApiError::internal)?;
+    if ip_count > 20 {
+        return Err(ApiError::too_many_requests(
+            "otp_ip_rate_limited",
+            "daily verification code limit reached for this IP address",
+        ));
+    }
+
+    let code_num: u32 = OsRng.gen_range(0..1_000_000);
+    let code = format!("{code_num:06}");
+    let otp_record = StoredEmailOtp {
+        code_hash: sha256_hex(&code),
+        attempts: 0,
+    };
+    let serialized = serde_json::to_string(&otp_record)
+        .map_err(|e| ApiError::internal(format!("serialize OTP: {e}")))?;
+
+    state.email.send_otp(&email, &code).await?;
+
+    state
+        .ephemeral
+        .set_ex(
+            &format!("otp:email:{email_hash}"),
+            &serialized,
+            EMAIL_OTP_TTL_SEC,
+        )
+        .await
+        .map_err(ApiError::internal)?;
+    state
+        .ephemeral
+        .set_ex(&cd_key, "1", EMAIL_COOLDOWN_SEC)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(OtpSendResponse {
+        sent: true,
+        cooldown_sec: u32::try_from(EMAIL_COOLDOWN_SEC).unwrap_or(60),
+        expires_in_sec: u32::try_from(EMAIL_OTP_TTL_SEC).unwrap_or(600),
+    })
+}
+
+pub async fn email_verify(
+    state: &AppState,
+    req: EmailVerifyRequest,
+) -> Result<AuthResponse, ApiError> {
+    if !state.config.features.email_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "email_login_disabled",
+            "Email OTP login is currently disabled",
+        ));
+    }
+
+    let email = normalize_email(&req.email)?;
+    let device_id = sanitize_device_id(&req.device_id)?;
+    let otp_key = format!("otp:email:{}", sha256_hex(&email));
+
+    let raw = state
+        .ephemeral
+        .get(&otp_key)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::unauthorized(
+                "otp_expired_or_missing",
+                "verification code missing or expired",
+            )
+        })?;
+
+    let mut otp: StoredEmailOtp = serde_json::from_str(&raw)
+        .map_err(|e| ApiError::internal(format!("parse OTP state: {e}")))?;
+
+    if sha256_hex(req.code.trim()) != otp.code_hash {
+        otp.attempts = otp.attempts.saturating_add(1);
+        if otp.attempts >= EMAIL_MAX_ATTEMPTS {
+            let _ = state.ephemeral.del(&otp_key).await;
+        } else if let Ok(updated) = serde_json::to_string(&otp) {
+            let _ = state.ephemeral.set_ex(&otp_key, &updated, 300).await;
+        }
+        return Err(ApiError::unauthorized(
+            "otp_invalid",
+            "verification code is incorrect",
+        ));
+    }
+
+    let _ = state.ephemeral.del(&otp_key).await;
+
+    let mut tx = state.db.begin().await?;
+    let user_id = find_or_create_email_user(&mut tx, &email).await?;
+    let auth = issue_session(
+        &mut tx,
+        &state.jwt,
+        &state.config,
+        user_id,
+        &device_id,
+        &req.device_name,
+        req.platform,
+        &req.app_version,
+        "email",
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(auth)
+}
+
+pub async fn rotate_refresh_token(
+    state: &AppState,
+    req: RefreshRequest,
+) -> Result<TokenPair, ApiError> {
+    let device_id = sanitize_device_id(&req.device_id)?;
+    let token_hash = hash_refresh_token(req.refresh_token.trim());
+    let now = Utc::now();
+
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        r#"
+        SELECT s.id, s.user_id, s.family_id, s.device_id, s.device_name, s.platform, s.app_version,
+               s.expires_at, s.revoked_at, s.revoke_reason, u.status
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.refresh_token_hash = $1
+        FOR UPDATE OF s
+        "#,
+    )
+    .bind(token_hash.as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(ApiError::unauthorized(
+            "invalid_refresh_token",
+            "refresh token is invalid",
+        ));
+    };
+
+    let session_id: Uuid = row.get("id");
+    let user_id: Uuid = row.get("user_id");
+    let family_id: Uuid = row.get("family_id");
+    let stored_device_id: String = row.get("device_id");
+    let device_name: String = row.get("device_name");
+    let platform: String = row.get("platform");
+    let app_version: String = row.get("app_version");
+    let expires_at: DateTime<Utc> = row.get("expires_at");
+    let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
+    let revoke_reason: Option<String> = row.get("revoke_reason");
+    let user_status: String = row.get("status");
+
+    if revoked_at.is_some() {
+        if revoke_reason.as_deref() == Some("rotated") {
+            sqlx::query(
+                "UPDATE sessions SET revoked_at = $2, revoke_reason = 'reuse_detected' WHERE family_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(family_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO audit_log (user_id, actor, action, detail) VALUES ($1, $2, 'refresh_reuse_detected', $3)",
+            )
+            .bind(user_id)
+            .bind(format!("user:{user_id}"))
+            .bind(json!({ "familyId": family_id, "reusedSessionId": session_id }))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(ApiError::unauthorized(
+                "token_reused",
+                "refresh token reuse detected; session family has been revoked",
+            ));
+        }
+        return Err(ApiError::unauthorized(
+            "session_revoked",
+            "session has been revoked",
+        ));
+    }
+
+    if expires_at <= now {
+        return Err(ApiError::unauthorized(
+            "refresh_expired",
+            "refresh token has expired",
+        ));
+    }
+    if stored_device_id != device_id {
+        return Err(ApiError::unauthorized(
+            "device_mismatch",
+            "deviceId does not match session",
+        ));
+    }
+    if user_status != "active" {
+        return Err(ApiError::forbidden(
+            "account_disabled",
+            format!("account is in '{user_status}' state"),
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = $2, revoke_reason = 'rotated', last_seen_at = $2 WHERE id = $1",
+    )
+    .bind(session_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    let new_session_id = Uuid::new_v4();
+    let (new_refresh, new_hash) = generate_refresh_token();
+    let new_expires_at = now + ChronoDuration::days(state.config.refresh_ttl_days);
+
+    sqlx::query(
+        r#"
+        INSERT INTO sessions (id, user_id, family_id, device_id, device_name, platform, app_version, refresh_token_hash, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "#,
+    )
+    .bind(new_session_id)
+    .bind(user_id)
+    .bind(family_id)
+    .bind(&stored_device_id)
+    .bind(&device_name)
+    .bind(&platform)
+    .bind(&app_version)
+    .bind(new_hash.as_slice())
+    .bind(new_expires_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let access_token = state
+        .jwt
+        .sign_access_token(user_id, new_session_id, now.timestamp())
+        .map_err(ApiError::internal)?;
+
+    Ok(TokenPair {
+        access_token,
+        refresh_token: new_refresh,
+        expires_in_sec: state.jwt.access_ttl_sec,
+        token_type: "Bearer".to_string(),
+    })
+}
+
+pub async fn logout(
+    state: &AppState,
+    user_id: Uuid,
+    current_session_id: Uuid,
+    req: LogoutRequest,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    if req.all_devices {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, revoke_reason = 'logout_all' WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    } else if let Some(raw_refresh) = req
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let hash = hash_refresh_token(raw_refresh);
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $3, revoke_reason = 'logout' WHERE user_id = $1 AND (id = $2 OR refresh_token_hash = $4) AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(current_session_id)
+        .bind(now)
+        .bind(hash.as_slice())
+        .execute(&state.db)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $3, revoke_reason = 'logout' WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(current_session_id)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn update_profile(
+    pool: &PgPool,
+    user_id: Uuid,
+    req: UpdateProfileRequest,
+) -> Result<UserProfile, ApiError> {
+    let nickname = req
+        .nickname
+        .as_deref()
+        .map(str::trim)
+        .map(|s| s.chars().take(32).collect::<String>());
+    if let Some(ref nick) = nickname {
+        if nick.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_nickname",
+                "nickname must not be empty",
+            ));
+        }
+    }
+
+    let avatar_url = req
+        .avatar_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(512).collect::<String>());
+    if let Some(ref url) = avatar_url {
+        if !url.starts_with("https://") {
+            return Err(ApiError::bad_request(
+                "invalid_avatar_url",
+                "avatarUrl must use https://",
+            ));
+        }
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET nickname = COALESCE($2, nickname),
+            avatar_url = COALESCE($3, avatar_url),
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(user_id)
+    .bind(nickname)
+    .bind(avatar_url)
+    .execute(pool)
+    .await?;
+
+    load_user_profile_pool(pool, user_id).await
+}
+
+pub async fn list_devices(
+    pool: &PgPool,
+    user_id: Uuid,
+    current_session_id: Uuid,
+) -> Result<Vec<DeviceInfo>, ApiError> {
+    let now = Utc::now();
+    let rows = sqlx::query(
+        r#"
+        SELECT id, device_id, device_name, platform, app_version, last_seen_at
+        FROM sessions
+        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
+        ORDER BY last_seen_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+
+    let mut devices = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sid: Uuid = row.get("id");
+        let platform_str: String = row.get("platform");
+        let platform: Platform = serde_json::from_value(json!(platform_str)).map_err(|e| {
+            ApiError::internal(format!("invalid stored platform '{platform_str}': {e}"))
+        })?;
+        let last_seen: DateTime<Utc> = row.get("last_seen_at");
+        devices.push(DeviceInfo {
+            session_id: Some(sid),
+            device_id: row.get("device_id"),
+            device_name: row.get("device_name"),
+            platform,
+            app_version: row.get("app_version"),
+            last_seen_at: Some(last_seen.timestamp_millis()),
+            is_current: sid == current_session_id,
+        });
+    }
+    Ok(devices)
+}
+
+pub async fn revoke_device(
+    pool: &PgPool,
+    user_id: Uuid,
+    target_session_id: Uuid,
+) -> Result<(), ApiError> {
+    let result = sqlx::query(
+        "UPDATE sessions SET revoked_at = now(), revoke_reason = 'user_removed' WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(target_session_id)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found(
+            "session_not_found",
+            "active device session not found",
+        ));
+    }
+    Ok(())
+}
