@@ -16,7 +16,8 @@
    ```
 3. **构建并上传镜像**（本机或推送到阿里云容器镜像服务 ACR 个人版）：
    ```bash
-   # 在本机工作区执行（自动打包 xiangqix-server + xiangqix/crates）
+   # 在本机工作区执行（自动打包 xiangqix-server + xiangqix/crates + xiangqix-admin-pages）
+   # 同级目录须包含 xiangqix-admin-pages（Vite 构建在镜像内完成，产物安装至 /usr/local/share/xiangqix-admin）
    cd /Users/zhangpengju/MyProjects/XiangqiX/xiangqix-server
    ./deploy/prod/build-image.sh registry.cn-hangzhou.aliyuncs.com/xiangqix/server:0.1.0
    docker push registry.cn-hangzhou.aliyuncs.com/xiangqix/server:0.1.0

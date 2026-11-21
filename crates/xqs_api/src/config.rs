@@ -1,5 +1,7 @@
 //! Environment configuration for `xiangqix-server`.
 
+use std::path::PathBuf;
+
 use xq_sync_proto::{MetaFeatureFlags, MetaMinClientVersions};
 
 #[derive(Clone, Debug)]
@@ -28,6 +30,8 @@ pub struct Config {
     pub admin_token: Option<String>,
     pub admin_access_mode: String,
     pub admin_session_ttl_sec: u64,
+    /// Directory containing the built Vite admin SPA (`index.html` + `assets/`).
+    pub admin_dist: Option<PathBuf>,
     pub features: MetaFeatureFlags,
     pub min_client_versions: MetaMinClientVersions,
 }
@@ -59,6 +63,7 @@ impl Default for Config {
             admin_token: None,
             admin_access_mode: "public".to_string(),
             admin_session_ttl_sec: 7200,
+            admin_dist: None,
             features: MetaFeatureFlags {
                 sync_enabled: true,
                 ..MetaFeatureFlags::default()
@@ -145,6 +150,15 @@ impl Config {
         }
         if let Some(ttl) = env_u64("XQS_ADMIN_SESSION_TTL_SEC") {
             cfg.admin_session_ttl_sec = ttl.clamp(300, 86_400);
+        }
+
+        if let Some(path) = env_non_empty("XQS_ADMIN_DIST") {
+            cfg.admin_dist = Some(PathBuf::from(path));
+        } else {
+            let default_dist = PathBuf::from("/usr/local/share/xiangqix-admin");
+            if default_dist.is_dir() {
+                cfg.admin_dist = Some(default_dist);
+            }
         }
 
         let wx_configured = cfg.wx_appid.is_some() && cfg.wx_secret.is_some();

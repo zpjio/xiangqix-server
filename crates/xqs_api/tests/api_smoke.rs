@@ -15,6 +15,27 @@ use xq_sync_proto::{
 };
 use xqs_api::{build_app, lazy_pg_pool, run_migrations, Config};
 
+struct AdminDistFixture {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+fn admin_dist_fixture() -> AdminDistFixture {
+    let dir = tempfile::tempdir().expect("temp admin dist");
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><title>admin</title>",
+    )
+    .unwrap();
+    std::fs::write(assets.join("app.js"), "export {}").unwrap();
+    AdminDistFixture {
+        path: dir.path().to_path_buf(),
+        _dir: dir,
+    }
+}
+
 fn test_config(database_url: &str, allow_dev_auth: bool) -> Config {
     let mut cfg = Config {
         database_url: database_url.to_string(),
@@ -30,6 +51,16 @@ fn test_config(database_url: &str, allow_dev_auth: bool) -> Config {
         cfg.features.qr_weapp_login_enabled = true;
         cfg.features.email_login_enabled = true;
     }
+    cfg
+}
+
+fn test_config_with_admin_dist(
+    database_url: &str,
+    allow_dev_auth: bool,
+    admin_dist: std::path::PathBuf,
+) -> Config {
+    let mut cfg = test_config(database_url, allow_dev_auth);
+    cfg.admin_dist = Some(admin_dist);
     cfg
 }
 
@@ -667,6 +698,15 @@ async fn e2e_delta_sync_push_pull_conflict_and_summary() {
 }
 
 #[tokio::test]
+async fn admin_ui_returns_service_unavailable_without_dist() {
+    let mut cfg = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    cfg.admin_token = Some("admin_dist_missing_secret_key_0123456789abcdef".to_string());
+    let app = build_app(cfg).unwrap();
+    let (st, _, _) = send_json(&app, Method::GET, "/admin", None, None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
 async fn admin_security_disabled_loopback_and_brute_force_lockout() {
     // 1. When admin_token is None, /admin and /v1/admin/login return 404 Not Found.
     let app_disabled =
@@ -675,7 +715,12 @@ async fn admin_security_disabled_loopback_and_brute_force_lockout() {
     assert_eq!(st_404, StatusCode::NOT_FOUND);
 
     // 2. In loopback mode, proxied external IP gets 404 while loopback gets 200 HTML.
-    let mut cfg_loop = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    let dist = admin_dist_fixture();
+    let mut cfg_loop = test_config_with_admin_dist(
+        "postgres://xqs:xqs@127.0.0.1:59999/xqs",
+        false,
+        dist.path.clone(),
+    );
     cfg_loop.admin_token = Some("loopback_admin_secret_key_0123456789abcdef".to_string());
     cfg_loop.admin_access_mode = "loopback".to_string();
     let app_loop = build_app(cfg_loop).unwrap();
@@ -703,6 +748,24 @@ async fn admin_security_disabled_loopback_and_brute_force_lockout() {
             .get("x-frame-options")
             .and_then(|v| v.to_str().ok()),
         Some("DENY")
+    );
+    let body_local = to_bytes(res_local.into_body(), usize::MAX).await.unwrap();
+    assert!(body_local.windows(5).any(|w| w == b"admin"));
+
+    let req_asset = Request::builder()
+        .method(Method::GET)
+        .uri("/admin/assets/app.js")
+        .header("x-real-ip", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    let res_asset = app_loop.clone().oneshot(req_asset).await.unwrap();
+    assert_eq!(res_asset.status(), StatusCode::OK);
+    assert_eq!(
+        res_asset
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
     );
 
     // 3. Brute-force lockout: 5 failed login attempts lock the IP with 429 Too Many Requests.
@@ -894,9 +957,9 @@ async fn e2e_content_packs_and_daily_puzzle_lifecycle() {
     .await;
     assert_eq!(st_imp, StatusCode::OK);
     let imp_val: Value = serde_json::from_slice(&body_imp).unwrap();
-    assert_eq!(imp_val["imported"], json!(2));
-    assert_eq!(imp_val["skippedDuplicates"], json!(1));
-    assert_eq!(imp_val["totalGames"], json!(2));
+    assert_eq!(imp_val["importedCount"], json!(2));
+    assert_eq!(imp_val["skippedDuplicateCount"], json!(1));
+    assert_eq!(imp_val["totalGamesCount"], json!(2));
 
     // Draft pack is not yet visible to clients.
     let (st_hidden, _, _) = send_json(
@@ -1054,8 +1117,9 @@ async fn e2e_content_packs_and_daily_puzzle_lifecycle() {
     .await;
     assert_eq!(st_imp, StatusCode::OK);
     let imp_val = serde_json::from_slice::<Value>(&body_imp).unwrap();
-    assert_eq!(imp_val["insertedCount"], json!(2));
-    assert_eq!(imp_val["skippedDuplicates"], json!(0));
+    assert_eq!(imp_val["importedCount"], json!(2));
+    assert_eq!(imp_val["skippedDuplicateCount"], json!(0));
+    assert_eq!(imp_val["invalidCount"], json!(0));
 
     // Re-importing the exact same puzzles (ignoring dash/case) skips duplicates cleanly.
     let (st_dup, _, body_dup) = send_json(
@@ -1076,7 +1140,7 @@ async fn e2e_content_packs_and_daily_puzzle_lifecycle() {
     .await;
     assert_eq!(st_dup, StatusCode::OK);
     let dup_val = serde_json::from_slice::<Value>(&body_dup).unwrap();
-    assert_eq!(dup_val["insertedCount"], json!(0));
+    assert_eq!(dup_val["importedCount"], json!(0));
     assert_eq!(dup_val["skippedDuplicates"], json!(1));
 
     // Consecutive dates without manual override deterministically select distinct pool puzzles.

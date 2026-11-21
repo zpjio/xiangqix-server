@@ -18,16 +18,27 @@ if [[ ! -d "$WS_ROOT/xiangqix/crates/xq_sync_proto" ]]; then
   exit 1
 fi
 
+if [[ ! -d "$WS_ROOT/xiangqix-admin-pages" ]]; then
+  echo "error: expected sibling repo at $WS_ROOT/xiangqix-admin-pages" >&2
+  exit 1
+fi
+
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
-mkdir -p "$STAGE_DIR/xiangqix" "$STAGE_DIR/xiangqix-server"
+mkdir -p "$STAGE_DIR/xiangqix" "$STAGE_DIR/xiangqix-server" "$STAGE_DIR/xiangqix-admin-pages"
 cp "$WS_ROOT/xiangqix/Cargo.toml" "$STAGE_DIR/xiangqix/"
 cp -R "$WS_ROOT/xiangqix/crates" "$STAGE_DIR/xiangqix/crates"
 
 cp "$SERVER_ROOT/Cargo.toml" "$SERVER_ROOT/Cargo.lock" "$SERVER_ROOT/rust-toolchain.toml" "$STAGE_DIR/xiangqix-server/"
 cp -R "$SERVER_ROOT/crates" "$STAGE_DIR/xiangqix-server/crates"
 cp -R "$SERVER_ROOT/migrations" "$STAGE_DIR/xiangqix-server/migrations"
+
+rsync -a \
+  --exclude node_modules \
+  --exclude dist \
+  --exclude .git \
+  "$WS_ROOT/xiangqix-admin-pages/" "$STAGE_DIR/xiangqix-admin-pages/"
 
 echo "==> Building Docker image $TAG"
 docker build \
