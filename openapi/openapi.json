@@ -2316,7 +2316,7 @@
             },
             "description": "Code redeemed"
           },
-          "501": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2324,7 +2324,17 @@
                 }
               }
             },
-            "description": "Code redemption is scheduled for Phase 2"
+            "description": "Invalid or expired code"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Code already redeemed"
           }
         },
         "tags": [

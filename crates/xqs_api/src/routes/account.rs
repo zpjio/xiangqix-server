@@ -3,7 +3,10 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::Row;
 use uuid::Uuid;
 use xq_sync_proto::{
     DevicesResponse, EntitlementsResponse, PlanFeaturesDto, ProblemDetails, RedeemRequest,
@@ -135,6 +138,19 @@ pub async fn get_entitlements(
     }))
 }
 
+pub fn normalize_redeem_code(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+pub fn hash_redeem_code(raw: &str) -> Vec<u8> {
+    let norm = normalize_redeem_code(raw);
+    Sha256::digest(norm.as_bytes()).to_vec()
+}
+
 #[utoipa::path(
     post,
     path = "/v1/redeem",
@@ -142,11 +158,152 @@ pub async fn get_entitlements(
     request_body = RedeemRequest,
     responses(
         (status = 200, description = "Code redeemed", body = RedeemResponse),
-        (status = 501, description = "Code redemption is scheduled for Phase 2", body = ProblemDetails)
+        (status = 400, description = "Invalid or expired code", body = ProblemDetails),
+        (status = 409, description = "Code already redeemed", body = ProblemDetails)
     )
 )]
-pub async fn redeem_code() -> Result<Json<RedeemResponse>, ApiError> {
-    Err(ApiError::not_implemented(
-        "code redemption is scheduled for Phase 2",
-    ))
+pub async fn redeem_code(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<RedeemRequest>,
+) -> Result<Json<RedeemResponse>, ApiError> {
+    let normalized = normalize_redeem_code(&req.code);
+    if normalized.len() < 6 || normalized.len() > 64 {
+        return Err(ApiError::bad_request(
+            "invalid_redeem_code",
+            "兑换码格式无效",
+        ));
+    }
+    let code_hash = Sha256::digest(normalized.as_bytes()).to_vec();
+    let now = Utc::now();
+
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        r#"
+        SELECT id, batch, plan_code, duration_days, max_uses, used_count, expires_at
+        FROM redeem_codes
+        WHERE code_hash = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(&code_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(ApiError::bad_request(
+            "invalid_redeem_code",
+            "兑换码不存在或输入有误",
+        ));
+    };
+
+    let code_id: Uuid = row.get("id");
+    let batch: String = row.get("batch");
+    let plan_code: String = row.get("plan_code");
+    let duration_days: i32 = row.get("duration_days");
+    let max_uses: i32 = row.get("max_uses");
+    let used_count: i32 = row.get("used_count");
+    let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
+
+    if let Some(exp) = expires_at {
+        if exp <= now {
+            return Err(ApiError::bad_request(
+                "redeem_code_expired",
+                "该兑换码已过期",
+            ));
+        }
+    }
+    if used_count >= max_uses {
+        return Err(ApiError::conflict(
+            "redeem_code_exhausted",
+            "该兑换码已被领完或已达使用次数上限",
+        ));
+    }
+
+    let dup: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM redemptions WHERE code_id = $1 AND user_id = $2 LIMIT 1")
+            .bind(code_id)
+            .bind(auth.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if dup.is_some() {
+        return Err(ApiError::conflict(
+            "already_redeemed",
+            "您的账号已使用过该兑换码",
+        ));
+    }
+
+    let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+        r#"
+        SELECT MAX(ends_at)
+        FROM entitlements
+        WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(&plan_code)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let base_start = current_max_end.unwrap_or(now);
+    let ends_at = base_start + Duration::days(i64::from(duration_days.max(1)));
+
+    let entitlement_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO entitlements (user_id, plan_code, source, source_ref, starts_at, ends_at)
+        VALUES ($1, $2, 'redeem', $3, $4, $5)
+        RETURNING id
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(&plan_code)
+    .bind(format!("batch:{batch}:{code_id}"))
+    .bind(now)
+    .bind(ends_at)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE redeem_codes SET used_count = used_count + 1 WHERE id = $1")
+        .bind(code_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO redemptions (code_id, user_id, entitlement_id, redeemed_at)
+        VALUES ($1, $2, $3, $4)
+        "#,
+    )
+    .bind(code_id)
+    .bind(auth.user_id)
+    .bind(entitlement_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO audit_log (user_id, actor, action, detail)
+        VALUES ($1, 'user', 'redeem_code', $2)
+        "#,
+    )
+    .bind(auth.user_id)
+    .bind(json!({
+        "codeId": code_id,
+        "batch": batch,
+        "planCode": plan_code,
+        "durationDays": duration_days,
+        "endsAt": ends_at.timestamp_millis(),
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Json(RedeemResponse {
+        redeemed: true,
+        plan_code,
+        expires_at: Some(ends_at.timestamp_millis()),
+    }))
 }

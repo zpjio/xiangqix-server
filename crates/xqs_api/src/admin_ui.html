@@ -1,0 +1,1051 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>象棋X · 云服务管理后台 (Admin Console)</title>
+  <style>
+    :root {
+      --bg: #0f1216;
+      --surface: #171b22;
+      --elevated: #1f2530;
+      --border: #2c3444;
+      --text: #eceff4;
+      --muted: #9aa5b8;
+      --gold: #d4a853;
+      --jade: #38a87d;
+      --crimson: #e05252;
+      --blue: #4c8df6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .hidden { display: none !important; }
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      transition: all 0.15s;
+    }
+    button:hover:not(:disabled) { border-color: var(--gold); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--gold);
+      color: #15130f;
+      border-color: var(--gold);
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-jade {
+      background: rgba(56, 168, 125, 0.18);
+      color: #6ee7b7;
+      border-color: rgba(56, 168, 125, 0.45);
+    }
+    .btn-danger {
+      background: rgba(224, 82, 82, 0.16);
+      color: #fca5a5;
+      border-color: rgba(224, 82, 82, 0.4);
+    }
+    input, select, textarea {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 7px 11px;
+      border-radius: 6px;
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--gold); }
+
+    /* Login card */
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }
+    .login-card h1 { font-size: 18px; margin-bottom: 6px; color: var(--gold); }
+    .login-card p { font-size: 12px; color: var(--muted); margin-bottom: 18px; }
+
+    /* App shell */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .brand-mark {
+      width: 26px; height: 26px; border-radius: 6px;
+      background: var(--gold); color: #16130d;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 800;
+    }
+    .nav-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tab-btn {
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-size: 13px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .tab-btn.active {
+      background: var(--elevated);
+      color: var(--gold);
+      border-color: var(--border);
+      font-weight: 600;
+    }
+    .container { max-width: 1280px; margin: 0 auto; padding: 20px 24px 48px; }
+    .grid-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-value { font-size: 24px; font-weight: 700; margin-top: 4px; color: var(--text); }
+    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .panel-title { font-size: 15px; font-weight: 600; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 10px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; background: rgba(255,255,255,0.02); }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-member { background: rgba(212, 168, 83, 0.18); color: var(--gold); }
+    .badge-free { background: rgba(154, 165, 184, 0.15); color: var(--muted); }
+    .badge-active { background: rgba(56, 168, 125, 0.18); color: #6ee7b7; }
+    .badge-banned { background: rgba(224, 82, 82, 0.2); color: #fca5a5; }
+    .badge-info { background: rgba(76, 141, 246, 0.18); color: #93c5fd; }
+
+    .alert {
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+    }
+    .alert-error { background: rgba(224, 82, 82, 0.14); border-color: rgba(224, 82, 82, 0.4); color: #fca5a5; }
+    .alert-ok { background: rgba(56, 168, 125, 0.14); border-color: rgba(56, 168, 125, 0.4); color: #6ee7b7; }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.68);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 50;
+    }
+    .modal-box {
+      width: 100%;
+      max-width: 680px;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    pre.code-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 360px;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <!-- 登录视图 -->
+  <div id="loginView" class="login-wrap">
+    <form id="loginForm" class="login-card">
+      <h1>象棋X · 云服务管理台</h1>
+      <p>受 Redis 防爆破锁定（5 次失败冻结 IP 30 分钟）、恒定时间密钥校验与全量操作审计保护。</p>
+      <div id="loginError" class="alert alert-error hidden"></div>
+      <div style="margin-bottom: 14px;">
+        <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:6px;">管理员高熵密钥 (XQS_ADMIN_TOKEN)</label>
+        <input id="adminTokenInput" type="password" class="mono" style="width:100%;" placeholder="输入 256-bit 管理员密钥" required />
+      </div>
+      <button id="loginSubmitBtn" type="submit" class="btn-primary" style="width:100%;padding:9px;">验证并进入后台</button>
+    </form>
+  </div>
+
+  <!-- 主管理视图 -->
+  <div id="appView" class="hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">象</span>
+        <span>象棋X 管理后台</span>
+        <span id="accessModeBadge" class="badge badge-info mono">public</span>
+      </div>
+      <nav class="nav-tabs">
+        <button type="button" class="tab-btn active" data-tab="overview">运行总览</button>
+        <button type="button" class="tab-btn" data-tab="users">注册用户与会员</button>
+        <button type="button" class="tab-btn" data-tab="codes">兑换码批次</button>
+        <button type="button" class="tab-btn" data-tab="sync">云端同步数据</button>
+        <button type="button" class="tab-btn" data-tab="audit">安全审计日志</button>
+      </nav>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" id="refreshCurrentBtn">刷新</button>
+        <button type="button" id="logoutBtn" class="btn-danger">安全退出</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="globalNotice" class="alert hidden"></div>
+
+      <!-- Tab 1: Overview -->
+      <section id="tab-overview">
+        <div class="grid-cards" id="overviewCards"></div>
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">网关能力与安全策略状态</div>
+          </div>
+          <div id="overviewFlags" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;font-size:13px;"></div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Users -->
+      <section id="tab-users" class="hidden">
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">注册用户与会员管理</div>
+            <div class="toolbar">
+              <input id="userSearchInput" type="text" placeholder="搜索昵称 / 邮箱 / OpenID / UUID" style="width:240px;" />
+              <select id="userPlanFilter">
+                <option value="">全部等级</option>
+                <option value="member">会员 (member)</option>
+                <option value="free">免费版 (free)</option>
+              </select>
+              <select id="userStatusFilter">
+                <option value="">全部状态</option>
+                <option value="active">正常 (active)</option>
+                <option value="banned">已封禁 (banned)</option>
+              </select>
+              <button type="button" id="userSearchBtn" class="btn-primary">查询</button>
+            </div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>用户昵称 / UUID</th>
+                  <th>绑定身份</th>
+                  <th>会员方案 / 到期时间</th>
+                  <th>云棋谱 / 存储占用</th>
+                  <th>在线设备</th>
+                  <th>状态</th>
+                  <th>注册时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="usersTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Redeem Codes -->
+      <section id="tab-codes" class="hidden">
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">批量生成会员兑换码（仅生成时展示一次明文，库内仅存 SHA-256 哈希）</div>
+          </div>
+          <form id="genCodesForm" class="toolbar" style="gap:10px;">
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;">批次标识</label>
+              <input id="genBatchInput" type="text" placeholder="如 earlybird-202611" required style="width:160px;" />
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;">会员天数</label>
+              <input id="genDurationInput" type="number" value="365" min="1" max="36500" required style="width:95px;" />
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;">生成张数 (1~200)</label>
+              <input id="genCountInput" type="number" value="10" min="1" max="200" required style="width:110px;" />
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;">单码可用次数</label>
+              <input id="genMaxUsesInput" type="number" value="1" min="1" max="10000" required style="width:105px;" />
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;">兑换有效期(天,可选)</label>
+              <input id="genExpireDaysInput" type="number" placeholder="留空永不过期" min="1" max="3650" style="width:135px;" />
+            </div>
+            <div style="padding-top:16px;">
+              <button type="submit" class="btn-primary">立即生成兑换码</button>
+            </div>
+          </form>
+
+          <div id="generatedCodesBox" class="hidden" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+              <span style="font-size:13px;color:var(--gold);font-weight:600;">本次新生成明文兑换码（请立即复制或下载保存）：</span>
+              <div style="display:flex;gap:8px;">
+                <button type="button" id="copyCodesBtn" class="btn-jade">一键复制全部</button>
+                <button type="button" id="downloadCsvBtn" class="btn-primary">下载 CSV</button>
+              </div>
+            </div>
+            <pre id="generatedCodesPre" class="code-box mono"></pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">已生成兑换码与核销记录</div>
+            <div class="toolbar">
+              <input id="codeBatchFilter" type="text" placeholder="按批次号筛选" />
+              <button type="button" id="codeFilterBtn">筛选</button>
+            </div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>兑换码 ID</th>
+                  <th>批次</th>
+                  <th>方案 / 天数</th>
+                  <th>已用 / 上限</th>
+                  <th>过期时间</th>
+                  <th>创建时间</th>
+                </tr>
+              </thead>
+              <tbody id="codesTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">最近核销明细</div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>核销用户</th>
+                  <th>批次</th>
+                  <th>兑换码 ID</th>
+                  <th>核销时间</th>
+                </tr>
+              </thead>
+              <tbody id="redemptionsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Sync Data -->
+      <section id="tab-sync" class="hidden">
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">云端同步数据维护 (sync_records)</div>
+            <div class="toolbar">
+              <input id="syncUserFilter" type="text" class="mono" placeholder="按用户 UUID 筛选" style="width:280px;" />
+              <select id="syncTypeFilter">
+                <option value="">全部类型</option>
+                <option value="game">棋谱 (game)</option>
+                <option value="folder">专题夹 (folder)</option>
+                <option value="bookmark">收藏 (bookmark)</option>
+                <option value="mistake_card">错题卡 (mistake_card)</option>
+                <option value="pref">偏好 (pref)</option>
+                <option value="kv">进度统计 (kv)</option>
+              </select>
+              <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;">
+                <input id="syncIncludeDeleted" type="checkbox" /> 含已删除墓碑
+              </label>
+              <button type="button" id="syncSearchBtn" class="btn-primary">查询</button>
+            </div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>所属用户</th>
+                  <th>类型 / Entity ID</th>
+                  <th>标题摘要 / 指纹</th>
+                  <th>版本 (seq)</th>
+                  <th>大小</th>
+                  <th>来源设备</th>
+                  <th>更新时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="syncTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: Audit Logs -->
+      <section id="tab-audit" class="hidden">
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title">安全审计日志 (audit_log)</div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>时间</th>
+                  <th>执行者</th>
+                  <th>动作 (Action)</th>
+                  <th>目标用户 UUID</th>
+                  <th>来源 IP</th>
+                  <th>详情 JSON</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 通用弹窗 -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="modalTitle">详情</strong>
+        <button type="button" id="modalCloseBtn">关闭</button>
+      </div>
+      <div id="modalContent"></div>
+    </div>
+  </div>
+
+  <script>
+    const SESSION_KEY = 'xqx_admin_session_v1';
+    let currentTab = 'overview';
+    let lastGeneratedCodes = [];
+    let lastGeneratedBatch = '';
+
+    function getToken() { return sessionStorage.getItem(SESSION_KEY) || ''; }
+    function setToken(t) {
+      if (!t) sessionStorage.removeItem(SESSION_KEY);
+      else sessionStorage.setItem(SESSION_KEY, t);
+    }
+
+    function esc(v) {
+      if (v === null || v === undefined) return '';
+      return String(v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function fmtTime(ms) {
+      if (!ms) return '-';
+      const d = new Date(Number(ms));
+      if (isNaN(d.getTime())) return '-';
+      return d.toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function fmtBytes(b) {
+      const n = Number(b || 0);
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function showNotice(msg, isError) {
+      const el = document.getElementById('globalNotice');
+      el.textContent = msg;
+      el.className = 'alert ' + (isError ? 'alert-error' : 'alert-ok');
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 6000);
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+      const tok = getToken();
+      if (tok) headers['Authorization'] = 'Bearer ' + tok;
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      if (res.status === 204) return null;
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && path !== '/v1/admin/login') {
+        setToken('');
+        switchToLogin(data.detail || '会话已过期，请重新登录');
+        throw new Error(data.detail || '未授权');
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || data.title || ('请求失败 HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function switchToLogin(errMsg) {
+      document.getElementById('appView').classList.add('hidden');
+      document.getElementById('loginView').classList.remove('hidden');
+      const errEl = document.getElementById('loginError');
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.classList.remove('hidden');
+      } else {
+        errEl.classList.add('hidden');
+      }
+    }
+
+    function switchToApp() {
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('appView').classList.remove('hidden');
+      loadCurrentTab();
+    }
+
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('loginSubmitBtn');
+      const input = document.getElementById('adminTokenInput');
+      const errEl = document.getElementById('loginError');
+      errEl.classList.add('hidden');
+      btn.disabled = true;
+      try {
+        const res = await api('/v1/admin/login', {
+          method: 'POST',
+          body: JSON.stringify({ token: input.value.trim() }),
+        });
+        setToken(res.sessionToken);
+        input.value = '';
+        document.getElementById('accessModeBadge').textContent = res.accessMode || 'public';
+        switchToApp();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('logoutBtn').addEventListener('click', async () => {
+      try { await api('/v1/admin/logout', { method: 'POST' }); } catch (_) {}
+      setToken('');
+      switchToLogin();
+    });
+
+    document.getElementById('refreshCurrentBtn').addEventListener('click', () => loadCurrentTab());
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentTab = btn.getAttribute('data-tab');
+        ['overview', 'users', 'codes', 'sync', 'audit'].forEach((t) => {
+          document.getElementById('tab-' + t).classList.toggle('hidden', t !== currentTab);
+        });
+        loadCurrentTab();
+      });
+    });
+
+    async function loadCurrentTab() {
+      try {
+        if (currentTab === 'overview') await loadOverview();
+        else if (currentTab === 'users') await loadUsers();
+        else if (currentTab === 'codes') await loadCodes();
+        else if (currentTab === 'sync') await loadSyncRecords();
+        else if (currentTab === 'audit') await loadAuditLogs();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    }
+
+    async function loadOverview() {
+      const d = await api('/v1/admin/overview');
+      document.getElementById('accessModeBadge').textContent = d.accessMode;
+      const cards = [
+        { label: '注册总用户', value: d.totalUsers, sub: `正常 ${d.activeUsers} · 封禁 ${d.bannedUsers}` },
+        { label: '当前有效会员', value: d.activeMembers, sub: '象棋X 会员 (20,000 局额度)' },
+        { label: '活跃登录设备会话', value: d.activeSessions, sub: '跨桌面端 / 小程序 / H5' },
+        { label: '云端同步棋谱数', value: d.totalSyncedGames, sub: `全部同步实体共 ${d.totalSyncedRecords} 条` },
+        { label: '云端数据存储占用', value: fmtBytes(d.totalSyncStorageBytes), sub: 'PostgreSQL JSONB 净荷' },
+        { label: '兑换码已核销 / 总数', value: `${d.usedRedeemCodes} / ${d.totalRedeemCodes}`, sub: 'SHA-256 哈希核销' },
+      ];
+      document.getElementById('overviewCards').innerHTML = cards.map((c) => `
+        <div class="stat-card">
+          <div class="stat-label">${esc(c.label)}</div>
+          <div class="stat-value mono">${esc(c.value)}</div>
+          <div class="stat-sub">${esc(c.sub)}</div>
+        </div>
+      `).join('');
+
+      const flags = [
+        ['管理台访问模式', d.accessMode === 'loopback' ? '仅本地隧道 (loopback)' : '公网纵深防护 (public)'],
+        ['微信小程序凭据 (WX_APPID)', d.wxConfigured ? '已配置' : '未配置'],
+        ['邮件 SMTP 服务', d.smtpConfigured ? '已配置' : '未配置'],
+        ['云同步总开关 (syncEnabled)', d.features.syncEnabled ? '开启' : '关闭'],
+        ['微信一键登录 (weappLogin)', d.features.weappLoginEnabled ? '开启' : '关闭'],
+        ['桌面扫码登录 (qrWeappLogin)', d.features.qrWeappLoginEnabled ? '开启' : '关闭'],
+        ['邮箱验证码登录 (emailLogin)', d.features.emailLoginEnabled ? '开启' : '关闭'],
+        ['客户端兑换码入口 (redeemUi)', d.features.redeemUiEnabled ? '开启' : '关闭'],
+      ];
+      document.getElementById('overviewFlags').innerHTML = flags.map(([k, v]) => `
+        <div style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);display:flex;justify-content:space-between;">
+          <span style="color:var(--muted);">${esc(k)}</span>
+          <strong class="mono">${esc(v)}</strong>
+        </div>
+      `).join('');
+    }
+
+    async function loadUsers() {
+      const q = document.getElementById('userSearchInput').value.trim();
+      const plan = document.getElementById('userPlanFilter').value;
+      const status = document.getElementById('userStatusFilter').value;
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      if (plan) params.set('plan', plan);
+      if (status) params.set('status', status);
+      const d = await api('/v1/admin/users?' + params.toString());
+      const tbody = document.getElementById('usersTableBody');
+      if (!d.users || d.users.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">暂无匹配用户</td></tr>';
+        return;
+      }
+      tbody.innerHTML = d.users.map((u) => {
+        const idText = (u.identities || []).map((i) => `${esc(i.provider)}: <span class="mono">${esc(i.providerUid)}</span>`).join('<br/>') || '<span style="color:var(--muted);">无</span>';
+        const planBadge = u.planCode === 'member'
+          ? `<span class="badge badge-member">象棋X 会员</span><div style="font-size:11px;color:var(--muted);margin-top:2px;">至 ${esc(fmtTime(u.planExpiresAt))}</div>`
+          : `<span class="badge badge-free">免费账号</span>`;
+        const statusBadge = u.status === 'active'
+          ? `<span class="badge badge-active">正常</span>`
+          : `<span class="badge badge-banned">${esc(u.status)}</span>`;
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:600;">${esc(u.nickname)}</div>
+              <div class="mono" style="font-size:11px;color:var(--muted);">${esc(u.userId)}</div>
+            </td>
+            <td style="font-size:12px;">${idText}</td>
+            <td>${planBadge}</td>
+            <td class="mono">${esc(u.syncedGamesCount)} 局 / ${esc(fmtBytes(u.totalSyncBytes))}</td>
+            <td class="mono">${esc(u.activeDevicesCount)} 台</td>
+            <td>${statusBadge}</td>
+            <td style="font-size:12px;color:var(--muted);">${esc(fmtTime(u.createdAt))}</td>
+            <td>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn-jade" data-act="grant" data-uid="${esc(u.userId)}" data-nick="${esc(u.nickname)}">赠会员</button>
+                <button type="button" data-act="detail" data-uid="${esc(u.userId)}">详情/设备</button>
+                <button type="button" data-act="syncjump" data-uid="${esc(u.userId)}">云数据</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      tbody.querySelectorAll('button[data-act]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const act = btn.getAttribute('data-act');
+          const uid = btn.getAttribute('data-uid');
+          const nick = btn.getAttribute('data-nick');
+          if (act === 'grant') openGrantModal(uid, nick);
+          else if (act === 'detail') openUserDetailModal(uid);
+          else if (act === 'syncjump') {
+            document.getElementById('syncUserFilter').value = uid;
+            document.querySelector('.tab-btn[data-tab="sync"]').click();
+          }
+        });
+      });
+    }
+
+    document.getElementById('userSearchBtn').addEventListener('click', () => loadUsers());
+
+    function openModal(title, html) {
+      document.getElementById('modalTitle').textContent = title;
+      document.getElementById('modalContent').innerHTML = html;
+      document.getElementById('modalBackdrop').classList.remove('hidden');
+    }
+    function closeModal() {
+      document.getElementById('modalBackdrop').classList.add('hidden');
+    }
+    document.getElementById('modalCloseBtn').addEventListener('click', closeModal);
+
+    function openGrantModal(userId, nickname) {
+      openModal(`赠送 / 延期会员 · ${nickname}`, `
+        <form id="grantForm" style="display:flex;flex-direction:column;gap:12px;">
+          <div style="font-size:12px;color:var(--muted);">目标用户 UUID：<span class="mono">${esc(userId)}</span>（若已有未到期会员将自动顺延叠加）</div>
+          <div>
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">增加会员天数</label>
+            <div style="display:flex;gap:8px;margin-bottom:8px;">
+              <button type="button" class="preset-day" data-d="30">30 天 (月卡)</button>
+              <button type="button" class="preset-day" data-d="90">90 天 (季卡)</button>
+              <button type="button" class="preset-day" data-d="365">365 天 (年卡)</button>
+              <button type="button" class="preset-day" data-d="3650">10 年 (终身挚友)</button>
+            </div>
+            <input id="grantDaysInput" type="number" value="365" min="1" max="36500" required style="width:100%;" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">备注说明 (可选)</label>
+            <input id="grantNoteInput" type="text" placeholder="如：内测棋友赠送 / 微信转账开通" style="width:100%;" />
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+            <button type="submit" class="btn-primary">确认开通 / 延期</button>
+          </div>
+        </form>
+      `);
+      document.querySelectorAll('.preset-day').forEach((b) => {
+        b.addEventListener('click', () => {
+          document.getElementById('grantDaysInput').value = b.getAttribute('data-d');
+        });
+      });
+      document.getElementById('grantForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const days = Number(document.getElementById('grantDaysInput').value);
+        const note = document.getElementById('grantNoteInput').value.trim();
+        try {
+          await api(`/v1/admin/users/${encodeURIComponent(userId)}/entitlements`, {
+            method: 'POST',
+            body: JSON.stringify({ planCode: 'member', durationDays: days, note: note || undefined }),
+          });
+          closeModal();
+          showNotice(`已为用户 ${nickname} 增加 ${days} 天会员权益`, false);
+          loadUsers();
+        } catch (err) {
+          showNotice(err.message, true);
+        }
+      });
+    }
+
+    async function openUserDetailModal(userId) {
+      const d = await api(`/v1/admin/users/${encodeURIComponent(userId)}`);
+      const u = d.user;
+      const isBanned = u.status === 'banned';
+      const entRows = (d.entitlements || []).map((e) => `
+        <tr>
+          <td><span class="badge badge-member">${esc(e.planCode)}</span></td>
+          <td>${esc(e.source)} ${e.sourceRef ? `(${esc(e.sourceRef)})` : ''}</td>
+          <td style="font-size:12px;">${esc(fmtTime(e.startsAt))} ~ ${esc(fmtTime(e.endsAt))}</td>
+          <td>${e.active ? '<span class="badge badge-active">生效中</span>' : '<span class="badge badge-free">已结束</span>'}</td>
+          <td>${e.active ? `<button type="button" class="btn-danger revoke-ent-btn" data-eid="${esc(e.id)}">立即终止</button>` : '-'}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无会员权益记录</td></tr>';
+
+      const sessRows = (d.sessions || []).map((s) => `
+        <tr>
+          <td>${esc(s.deviceName)} <span class="mono" style="font-size:11px;color:var(--muted);">(${esc(s.platform)} v${esc(s.appVersion)})</span></td>
+          <td style="font-size:12px;">${esc(fmtTime(s.lastSeenAt))}</td>
+          <td><button type="button" class="btn-danger kick-sess-btn" data-sid="${esc(s.sessionId)}">踢下线</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="3" style="color:var(--muted);text-align:center;">当前无在线会话</td></tr>';
+
+      openModal(`用户档案 · ${u.nickname}`, `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;padding:10px;background:var(--bg);border-radius:8px;">
+          <div>
+            <div style="font-weight:600;">${esc(u.nickname)} <span class="mono" style="font-size:11px;color:var(--muted);">${esc(u.userId)}</span></div>
+            <div style="font-size:12px;color:var(--muted);">同步游标 seq=${esc(u.syncSeq)} · 云棋谱 ${esc(u.syncedGamesCount)} 局 (${esc(fmtBytes(u.totalSyncBytes))})</div>
+          </div>
+          <button type="button" id="toggleBanUserBtn" class="${isBanned ? 'btn-jade' : 'btn-danger'}">
+            ${isBanned ? '解封该账号' : '封禁该账号'}
+          </button>
+        </div>
+
+        <h4 style="font-size:13px;margin:12px 0 6px;color:var(--gold);">会员权益记录</h4>
+        <table>
+          <thead><tr><th>等级</th><th>来源</th><th>有效期</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>${entRows}</tbody>
+        </table>
+
+        <h4 style="font-size:13px;margin:16px 0 6px;color:var(--gold);">当前在线设备会话 (${(d.sessions || []).length})</h4>
+        <table>
+          <thead><tr><th>设备名称 / 平台</th><th>最后活跃</th><th>操作</th></tr></thead>
+          <tbody>${sessRows}</tbody>
+        </table>
+      `);
+
+      document.getElementById('toggleBanUserBtn').addEventListener('click', async () => {
+        const nextStatus = isBanned ? 'active' : 'banned';
+        try {
+          await api(`/v1/admin/users/${encodeURIComponent(userId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: nextStatus }),
+          });
+          showNotice(`账号状态已更新为 ${nextStatus}`, false);
+          await openUserDetailModal(userId);
+          loadUsers();
+        } catch (err) {
+          showNotice(err.message, true);
+        }
+      });
+
+      document.querySelectorAll('.revoke-ent-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const eid = btn.getAttribute('data-eid');
+          try {
+            await api(`/v1/admin/users/${encodeURIComponent(userId)}/entitlements/${encodeURIComponent(eid)}`, { method: 'DELETE' });
+            showNotice('已终止该条会员权益', false);
+            await openUserDetailModal(userId);
+            loadUsers();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+
+      document.querySelectorAll('.kick-sess-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const sid = btn.getAttribute('data-sid');
+          try {
+            await api(`/v1/admin/users/${encodeURIComponent(userId)}/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+            showNotice('已将该设备踢下线', false);
+            await openUserDetailModal(userId);
+            loadUsers();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+    }
+
+    // Tab 3: Redeem Codes
+    document.getElementById('genCodesForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const batch = document.getElementById('genBatchInput').value.trim();
+      const durationDays = Number(document.getElementById('genDurationInput').value);
+      const count = Number(document.getElementById('genCountInput').value);
+      const maxUses = Number(document.getElementById('genMaxUsesInput').value);
+      const expRaw = document.getElementById('genExpireDaysInput').value.trim();
+      const expiresInDays = expRaw ? Number(expRaw) : undefined;
+      try {
+        const res = await api('/v1/admin/redeem-codes/generate', {
+          method: 'POST',
+          body: JSON.stringify({ batch, planCode: 'member', durationDays, count, maxUses, expiresInDays }),
+        });
+        lastGeneratedCodes = res.codes || [];
+        lastGeneratedBatch = res.batch;
+        document.getElementById('generatedCodesPre').textContent = lastGeneratedCodes.join('\n');
+        document.getElementById('generatedCodesBox').classList.remove('hidden');
+        showNotice(`成功生成 ${lastGeneratedCodes.length} 张兑换码（批次：${res.batch}）`, false);
+        loadCodes();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    });
+
+    document.getElementById('copyCodesBtn').addEventListener('click', async () => {
+      if (!lastGeneratedCodes.length) return;
+      await navigator.clipboard.writeText(lastGeneratedCodes.join('\n'));
+      showNotice('已复制全部兑换码到剪贴板', false);
+    });
+
+    document.getElementById('downloadCsvBtn').addEventListener('click', () => {
+      if (!lastGeneratedCodes.length) return;
+      const rows = ['code,batch'].concat(lastGeneratedCodes.map((c) => `${c},${lastGeneratedBatch}`));
+      const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `xiangqix-codes-${lastGeneratedBatch || 'batch'}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById('codeFilterBtn').addEventListener('click', () => loadCodes());
+
+    async function loadCodes() {
+      const batch = document.getElementById('codeBatchFilter').value.trim();
+      const params = new URLSearchParams();
+      if (batch) params.set('batch', batch);
+      const d = await api('/v1/admin/redeem-codes?' + params.toString());
+
+      const codesTbody = document.getElementById('codesTableBody');
+      codesTbody.innerHTML = (d.codes || []).map((c) => `
+        <tr>
+          <td class="mono" style="font-size:12px;">${esc(c.id)}</td>
+          <td><span class="badge badge-info">${esc(c.batch)}</span></td>
+          <td>${esc(c.planCode)} · ${esc(c.durationDays)} 天</td>
+          <td class="mono">${esc(c.usedCount)} / ${esc(c.maxUses)}</td>
+          <td style="font-size:12px;color:var(--muted);">${esc(fmtTime(c.expiresAt))}</td>
+          <td style="font-size:12px;color:var(--muted);">${esc(fmtTime(c.createdAt))}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">暂无兑换码批次记录</td></tr>';
+
+      const redTbody = document.getElementById('redemptionsTableBody');
+      redTbody.innerHTML = (d.redemptions || []).map((r) => `
+        <tr>
+          <td><strong>${esc(r.nickname)}</strong> <span class="mono" style="font-size:11px;color:var(--muted);">(${esc(r.userId)})</span></td>
+          <td><span class="badge badge-info">${esc(r.batch)}</span></td>
+          <td class="mono" style="font-size:12px;">${esc(r.codeId)}</td>
+          <td style="font-size:12px;color:var(--muted);">${esc(fmtTime(r.redeemedAt))}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">暂无核销记录</td></tr>';
+    }
+
+    // Tab 4: Sync Records
+    document.getElementById('syncSearchBtn').addEventListener('click', () => loadSyncRecords());
+
+    async function loadSyncRecords() {
+      const uid = document.getElementById('syncUserFilter').value.trim();
+      const et = document.getElementById('syncTypeFilter').value;
+      const incDel = document.getElementById('syncIncludeDeleted').checked;
+      const params = new URLSearchParams();
+      if (uid) params.set('userId', uid);
+      if (et) params.set('entityType', et);
+      if (incDel) params.set('includeDeleted', 'true');
+      const d = await api('/v1/admin/sync-records?' + params.toString());
+      const tbody = document.getElementById('syncTableBody');
+      if (!d.records || !d.records.length) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">暂无云端同步记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = d.records.map((r) => `
+        <tr>
+          <td>
+            <div>${esc(r.nickname)}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">${esc(r.userId)}</div>
+          </td>
+          <td>
+            <span class="badge badge-info">${esc(r.entityType)}</span>
+            <div class="mono" style="font-size:11px;margin-top:2px;">${esc(r.entityId)}</div>
+          </td>
+          <td>
+            <div>${esc(r.titlePreview || '-')} ${r.deleted ? '<span class="badge badge-banned">已删除墓碑</span>' : ''}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">${esc(r.fingerprint || '')}</div>
+          </td>
+          <td class="mono">v${esc(r.serverVersion)}</td>
+          <td class="mono">${esc(fmtBytes(r.payloadBytes))}</td>
+          <td class="mono" style="font-size:12px;">${esc(r.deviceId)}</td>
+          <td style="font-size:12px;color:var(--muted);">${esc(fmtTime(r.updatedAt))}</td>
+          <td>
+            <div style="display:flex;gap:6px;">
+              <button type="button" data-sync-view="1" data-uid="${esc(r.userId)}" data-et="${esc(r.entityType)}" data-eid="${esc(r.entityId)}">查看</button>
+              ${!r.deleted ? `<button type="button" class="btn-danger" data-sync-del="soft" data-uid="${esc(r.userId)}" data-et="${esc(r.entityType)}" data-eid="${esc(r.entityId)}">软删</button>` : ''}
+              <button type="button" class="btn-danger" data-sync-del="hard" data-uid="${esc(r.userId)}" data-et="${esc(r.entityType)}" data-eid="${esc(r.entityId)}">物理删</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+
+      tbody.querySelectorAll('button[data-sync-view]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const u = btn.getAttribute('data-uid');
+          const et = btn.getAttribute('data-et');
+          const eid = btn.getAttribute('data-eid');
+          const rec = await api(`/v1/admin/sync-records/${encodeURIComponent(u)}/${encodeURIComponent(et)}/${encodeURIComponent(eid)}`);
+          const pgn = rec.payload && rec.payload.pgn ? rec.payload.pgn : null;
+          openModal(`同步记录详情 · ${et}/${eid}`, `
+            ${pgn ? `<h4 style="font-size:12px;color:var(--gold);margin-bottom:6px;">棋谱 PGN 内容</h4><pre class="code-box mono" style="margin-bottom:14px;">${esc(pgn)}</pre>` : ''}
+            <h4 style="font-size:12px;color:var(--gold);margin-bottom:6px;">完整 JSON 净荷</h4>
+            <pre class="code-box mono">${esc(JSON.stringify(rec, null, 2))}</pre>
+          `);
+        });
+      });
+
+      tbody.querySelectorAll('button[data-sync-del]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const mode = btn.getAttribute('data-sync-del');
+          const u = btn.getAttribute('data-uid');
+          const et = btn.getAttribute('data-et');
+          const eid = btn.getAttribute('data-eid');
+          const hard = mode === 'hard';
+          await api(`/v1/admin/sync-records/${encodeURIComponent(u)}/${encodeURIComponent(et)}/${encodeURIComponent(eid)}?hard=${hard}`, {
+            method: 'DELETE',
+          });
+          showNotice(hard ? '已物理删除该同步记录' : '已标记软删除墓碑（客户端下次拉取将同步移除）', false);
+          loadSyncRecords();
+        });
+      });
+    }
+
+    // Tab 5: Audit Logs
+    async function loadAuditLogs() {
+      const d = await api('/v1/admin/audit-logs?limit=80');
+      const tbody = document.getElementById('auditTableBody');
+      tbody.innerHTML = (d.logs || []).map((l) => `
+        <tr>
+          <td class="mono">${esc(l.id)}</td>
+          <td style="font-size:12px;color:var(--muted);">${esc(fmtTime(l.createdAt))}</td>
+          <td><span class="badge badge-info">${esc(l.actor)}</span></td>
+          <td class="mono" style="font-weight:600;">${esc(l.action)}</td>
+          <td class="mono" style="font-size:11px;color:var(--muted);">${esc(l.userId || '-')}</td>
+          <td class="mono" style="font-size:12px;">${esc(l.ip || (l.detail && l.detail.clientIp) || '-')}</td>
+          <td><pre class="mono" style="font-size:11px;white-space:pre-wrap;max-width:420px;">${esc(JSON.stringify(l.detail))}</pre></td>
+        </tr>
+      `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:20px;">暂无审计日志</td></tr>';
+    }
+
+    // Boot
+    if (getToken()) {
+      switchToApp();
+    } else {
+      switchToLogin();
+    }
+  </script>
+</body>
+</html>

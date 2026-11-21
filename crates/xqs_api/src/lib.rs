@@ -140,6 +140,45 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/sync/records/{entity_type}/{entity_id}",
             get(routes::sync::get_record),
         )
+        .route("/admin", get(routes::admin::admin_ui_page))
+        .route("/admin/", get(routes::admin::admin_ui_page))
+        .route("/v1/admin/login", post(routes::admin::admin_login))
+        .route("/v1/admin/logout", post(routes::admin::admin_logout))
+        .route("/v1/admin/overview", get(routes::admin::get_overview))
+        .route("/v1/admin/users", get(routes::admin::list_users))
+        .route(
+            "/v1/admin/users/{user_id}",
+            get(routes::admin::get_user_detail).patch(routes::admin::patch_user),
+        )
+        .route(
+            "/v1/admin/users/{user_id}/entitlements",
+            post(routes::admin::grant_user_entitlement),
+        )
+        .route(
+            "/v1/admin/users/{user_id}/entitlements/{entitlement_id}",
+            delete(routes::admin::revoke_user_entitlement),
+        )
+        .route(
+            "/v1/admin/users/{user_id}/sessions/{session_id}",
+            delete(routes::admin::revoke_user_session),
+        )
+        .route(
+            "/v1/admin/redeem-codes",
+            get(routes::admin::list_redeem_codes),
+        )
+        .route(
+            "/v1/admin/redeem-codes/generate",
+            post(routes::admin::generate_redeem_codes),
+        )
+        .route(
+            "/v1/admin/sync-records",
+            get(routes::admin::list_sync_records),
+        )
+        .route(
+            "/v1/admin/sync-records/{user_id}/{entity_type}/{entity_id}",
+            get(routes::admin::get_sync_record_detail).delete(routes::admin::delete_sync_record),
+        )
+        .route("/v1/admin/audit-logs", get(routes::admin::list_audit_logs))
         .with_state(state)
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(CompressionLayer::new())

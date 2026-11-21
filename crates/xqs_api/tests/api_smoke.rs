@@ -159,7 +159,7 @@ async fn protected_routes_require_valid_bearer_token() {
 }
 
 #[tokio::test]
-async fn sms_returns_503_when_disabled_and_redeem_returns_501() {
+async fn sms_returns_503_when_disabled_and_redeem_requires_auth() {
     let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
 
     let (st_sms, _, body_sms) = send_json(
@@ -182,9 +182,9 @@ async fn sms_returns_503_when_disabled_and_redeem_returns_501() {
         Some(json!({"code": "TEST"})),
     )
     .await;
-    assert_eq!(st_redeem, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(st_redeem, StatusCode::UNAUTHORIZED);
     let p_redeem: ProblemDetails = serde_json::from_slice(&body_redeem).unwrap();
-    assert_eq!(p_redeem.code, "not_implemented");
+    assert_eq!(p_redeem.code, "missing_token");
 }
 
 #[tokio::test]
@@ -567,4 +567,188 @@ async fn e2e_delta_sync_push_pull_conflict_and_summary() {
     let ent: EntitlementsResponse = serde_json::from_slice(&body_ent).unwrap();
     assert_eq!(ent.plan_code, "free");
     assert_eq!(ent.usage.synced_games, 2);
+
+    // Admin Console end-to-end: login, generate redeem code, user redeems -> upgrades to member, admin soft-deletes sync record.
+    let mut admin_cfg = test_config(&url, true);
+    admin_cfg.admin_token =
+        Some("admin_secret_key_for_smoke_test_256bit_0123456789abcdef".to_string());
+    let admin_app = build_app(admin_cfg).unwrap();
+
+    let (st_adm_login, _, body_adm_login) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/admin/login",
+        None,
+        Some(json!({ "token": "admin_secret_key_for_smoke_test_256bit_0123456789abcdef" })),
+    )
+    .await;
+    assert_eq!(st_adm_login, StatusCode::OK);
+    let adm_login_val: Value = serde_json::from_slice(&body_adm_login).unwrap();
+    let adm_sess = adm_login_val["sessionToken"].as_str().unwrap();
+
+    let (st_ov, _, body_ov) = send_json(
+        &admin_app,
+        Method::GET,
+        "/v1/admin/overview",
+        Some(adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::OK);
+    let ov_val: Value = serde_json::from_slice(&body_ov).unwrap();
+    assert!(ov_val["totalUsers"].as_i64().unwrap() >= 1);
+
+    let (st_gen, _, body_gen) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/admin/redeem-codes/generate",
+        Some(adm_sess),
+        Some(json!({
+            "batch": format!("smoke-{tag}"),
+            "planCode": "member",
+            "durationDays": 30,
+            "count": 2,
+            "maxUses": 1
+        })),
+    )
+    .await;
+    assert_eq!(st_gen, StatusCode::OK);
+    let gen_val: Value = serde_json::from_slice(&body_gen).unwrap();
+    let first_code = gen_val["codes"][0].as_str().unwrap().to_string();
+
+    // User redeems the generated code via POST /v1/redeem
+    let (st_red, _, body_red) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/redeem",
+        Some(&auth_a.tokens.access_token),
+        Some(json!({ "code": first_code })),
+    )
+    .await;
+    assert_eq!(st_red, StatusCode::OK);
+    let red_val: Value = serde_json::from_slice(&body_red).unwrap();
+    assert_eq!(red_val["redeemed"], json!(true));
+    assert_eq!(red_val["planCode"], json!("member"));
+
+    // User entitlements now reflect member plan (maxSyncedGames = 20000)
+    let (st_ent2, _, body_ent2) = send_json(
+        &admin_app,
+        Method::GET,
+        "/v1/me/entitlements",
+        Some(&auth_a.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_ent2, StatusCode::OK);
+    let ent2: EntitlementsResponse = serde_json::from_slice(&body_ent2).unwrap();
+    assert_eq!(ent2.plan_code, "member");
+    assert_eq!(ent2.features.max_synced_games, 20000);
+
+    // Admin soft-deletes game-sync-1 and inspects audit logs
+    let del_uri = format!(
+        "/v1/admin/sync-records/{}/game/game-sync-1?hard=false",
+        auth_a.user.user_id
+    );
+    let (st_sdel, _, _) =
+        send_json(&admin_app, Method::DELETE, &del_uri, Some(adm_sess), None).await;
+    assert_eq!(st_sdel, StatusCode::NO_CONTENT);
+
+    let (st_aud, _, body_aud) = send_json(
+        &admin_app,
+        Method::GET,
+        "/v1/admin/audit-logs?limit=10",
+        Some(adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_aud, StatusCode::OK);
+    let aud_val: Value = serde_json::from_slice(&body_aud).unwrap();
+    assert!(!aud_val["logs"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn admin_security_disabled_loopback_and_brute_force_lockout() {
+    // 1. When admin_token is None, /admin and /v1/admin/login return 404 Not Found.
+    let app_disabled =
+        build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (st_404, _, _) = send_json(&app_disabled, Method::GET, "/admin", None, None).await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+
+    // 2. In loopback mode, proxied external IP gets 404 while loopback gets 200 HTML.
+    let mut cfg_loop = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    cfg_loop.admin_token = Some("loopback_admin_secret_key_0123456789abcdef".to_string());
+    cfg_loop.admin_access_mode = "loopback".to_string();
+    let app_loop = build_app(cfg_loop).unwrap();
+
+    let req_ext = Request::builder()
+        .method(Method::GET)
+        .uri("/admin")
+        .header("x-real-ip", "203.0.113.55")
+        .body(Body::empty())
+        .unwrap();
+    let res_ext = app_loop.clone().oneshot(req_ext).await.unwrap();
+    assert_eq!(res_ext.status(), StatusCode::NOT_FOUND);
+
+    let req_local = Request::builder()
+        .method(Method::GET)
+        .uri("/admin")
+        .header("x-real-ip", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    let res_local = app_loop.clone().oneshot(req_local).await.unwrap();
+    assert_eq!(res_local.status(), StatusCode::OK);
+    assert_eq!(
+        res_local
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+
+    // 3. Brute-force lockout: 5 failed login attempts lock the IP with 429 Too Many Requests.
+    let mut cfg_pub = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    cfg_pub.admin_token = Some("correct_admin_token_256bit_0123456789abcdef".to_string());
+    let app_pub = build_app(cfg_pub).unwrap();
+
+    for attempt in 1..=5 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/login")
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-real-ip", "198.51.100.77")
+            .body(Body::from(json!({ "token": "wrong_secret" }).to_string()))
+            .unwrap();
+        let res = app_pub.clone().oneshot(req).await.unwrap();
+        if attempt < 5 {
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    // Even the correct token from the locked IP is rejected with 429 during the lockout window.
+    let req_locked = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/login")
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-real-ip", "198.51.100.77")
+        .body(Body::from(
+            json!({ "token": "correct_admin_token_256bit_0123456789abcdef" }).to_string(),
+        ))
+        .unwrap();
+    let res_locked = app_pub.clone().oneshot(req_locked).await.unwrap();
+    assert_eq!(res_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // A clean IP logs in with the correct token and gets an adm_ session token.
+    let req_ok = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/login")
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-real-ip", "198.51.100.88")
+        .body(Body::from(
+            json!({ "token": "correct_admin_token_256bit_0123456789abcdef" }).to_string(),
+        ))
+        .unwrap();
+    let res_ok = app_pub.oneshot(req_ok).await.unwrap();
+    assert_eq!(res_ok.status(), StatusCode::OK);
 }

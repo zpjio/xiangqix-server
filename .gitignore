@@ -1,4 +1,6 @@
 /target
 .env
+.env.smtp.fill
+deploy/prod/.env.smtp.fill
 .DS_Store
 *.log

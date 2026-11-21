@@ -25,6 +25,9 @@ pub struct Config {
     pub smtp_user: Option<String>,
     pub smtp_pass: Option<String>,
     pub smtp_from: Option<String>,
+    pub admin_token: Option<String>,
+    pub admin_access_mode: String,
+    pub admin_session_ttl_sec: u64,
     pub features: MetaFeatureFlags,
     pub min_client_versions: MetaMinClientVersions,
 }
@@ -53,6 +56,9 @@ impl Default for Config {
             smtp_user: None,
             smtp_pass: None,
             smtp_from: None,
+            admin_token: None,
+            admin_access_mode: "public".to_string(),
+            admin_session_ttl_sec: 7200,
             features: MetaFeatureFlags {
                 sync_enabled: true,
                 ..MetaFeatureFlags::default()
@@ -129,6 +135,17 @@ impl Config {
         cfg.smtp_user = env_non_empty("XQS_SMTP_USER");
         cfg.smtp_pass = env_non_empty("XQS_SMTP_PASS");
         cfg.smtp_from = env_non_empty("XQS_SMTP_FROM");
+
+        cfg.admin_token = env_non_empty("XQS_ADMIN_TOKEN");
+        if let Some(mode) = env_non_empty("XQS_ADMIN_ACCESS_MODE") {
+            let lower = mode.to_ascii_lowercase();
+            if matches!(lower.as_str(), "public" | "loopback" | "disabled") {
+                cfg.admin_access_mode = lower;
+            }
+        }
+        if let Some(ttl) = env_u64("XQS_ADMIN_SESSION_TTL_SEC") {
+            cfg.admin_session_ttl_sec = ttl.clamp(300, 86_400);
+        }
 
         let wx_configured = cfg.wx_appid.is_some() && cfg.wx_secret.is_some();
         let smtp_configured = cfg.smtp_host.is_some()
