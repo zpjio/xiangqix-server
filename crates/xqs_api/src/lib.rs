@@ -140,6 +140,22 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/sync/records/{entity_type}/{entity_id}",
             get(routes::sync::get_record),
         )
+        .route(
+            "/v1/content/packs",
+            get(routes::content::list_content_packs),
+        )
+        .route(
+            "/v1/content/packs/{pack_key}/games",
+            get(routes::content::get_content_pack_games),
+        )
+        .route(
+            "/v1/content/daily-puzzle",
+            get(routes::content::get_daily_puzzle),
+        )
+        .route(
+            "/v1/content/daily-puzzles",
+            get(routes::content::list_daily_puzzles),
+        )
         .route("/admin", get(routes::admin::admin_ui_page))
         .route("/admin/", get(routes::admin::admin_ui_page))
         .route("/v1/admin/login", post(routes::admin::admin_login))
@@ -179,6 +195,47 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::admin::get_sync_record_detail).delete(routes::admin::delete_sync_record),
         )
         .route("/v1/admin/audit-logs", get(routes::admin::list_audit_logs))
+        .route(
+            "/v1/admin/content/packs",
+            get(routes::admin::admin_list_content_packs)
+                .post(routes::admin::admin_create_content_pack),
+        )
+        .route(
+            "/v1/admin/content/packs/{pack_id}",
+            axum::routing::patch(routes::admin::admin_patch_content_pack)
+                .delete(routes::admin::admin_delete_content_pack),
+        )
+        .route(
+            "/v1/admin/content/packs/{pack_id}/games",
+            get(routes::admin::admin_list_content_pack_games)
+                .post(routes::admin::admin_import_content_pack_games),
+        )
+        .route(
+            "/v1/admin/content/packs/{pack_id}/games/{game_id}",
+            delete(routes::admin::admin_delete_content_pack_game),
+        )
+        .route(
+            "/v1/admin/content/daily-puzzles",
+            get(routes::admin::admin_list_daily_puzzles)
+                .post(routes::admin::admin_upsert_daily_puzzle),
+        )
+        .route(
+            "/v1/admin/content/daily-puzzles/{puzzle_id}",
+            delete(routes::admin::admin_delete_daily_puzzle),
+        )
+        .route(
+            "/v1/admin/content/puzzle-pool",
+            get(routes::admin::admin_list_puzzle_pool),
+        )
+        .route(
+            "/v1/admin/content/puzzle-pool/import",
+            post(routes::admin::admin_import_puzzle_pool),
+        )
+        .route(
+            "/v1/admin/content/puzzle-pool/{puzzle_id}",
+            axum::routing::patch(routes::admin::admin_patch_puzzle_pool)
+                .delete(routes::admin::admin_delete_puzzle_pool),
+        )
         .with_state(state)
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(CompressionLayer::new())

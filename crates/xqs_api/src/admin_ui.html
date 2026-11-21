@@ -261,6 +261,7 @@
         <button type="button" class="tab-btn" data-tab="users">注册用户与会员</button>
         <button type="button" class="tab-btn" data-tab="codes">兑换码批次</button>
         <button type="button" class="tab-btn" data-tab="sync">云端同步数据</button>
+        <button type="button" class="tab-btn" data-tab="content">内容与谱包发布</button>
         <button type="button" class="tab-btn" data-tab="audit">安全审计日志</button>
       </nav>
       <div style="display:flex;gap:8px;align-items:center;">
@@ -454,7 +455,212 @@
         </div>
       </section>
 
-      <!-- Tab 5: Audit Logs -->
+      <!-- Tab 5: Content Publishing -->
+      <section id="tab-content" class="hidden">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">官方精选谱包管理（桌面端 / 小程序按需增量拉取）</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">仅发布公有领域古谱、客观大赛历史着法与原创解析；支持批量导入 PGN 并按棋谱指纹自动去重。</div>
+            </div>
+            <button type="button" id="toggleCreatePackBtn" class="btn-primary">新建官方谱包</button>
+          </div>
+
+          <form id="createPackForm" class="hidden" style="margin-bottom:16px;padding:14px;background:var(--bg);border:1px solid var(--border);border-radius:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">Slug（唯一英文标识，如 master-cup-2024）</label>
+              <input id="packSlugInput" type="text" class="mono" style="width:100%;" placeholder="ancient-classics-vol1" required />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">专题标题</label>
+              <input id="packTitleInput" type="text" style="width:100%;" placeholder="古谱精编 · 第一辑" required />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">副标题</label>
+              <input id="packSubtitleInput" type="text" style="width:100%;" placeholder="公有领域古谱选粹" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">分类</label>
+              <select id="packCategoryInput" style="width:100%;">
+                <option value="classic">经典古谱 (classic)</option>
+                <option value="master">大师名局 (master)</option>
+                <option value="tournament">大赛实录 (tournament)</option>
+                <option value="opening">开局定式 (opening)</option>
+                <option value="endgame">残局排局 (endgame)</option>
+              </select>
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">开放等级</label>
+              <select id="packTierInput" style="width:100%;">
+                <option value="free">免费开放 (free)</option>
+                <option value="member">会员专享 (member)</option>
+              </select>
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">标签（逗号分隔）</label>
+              <input id="packTagsInput" type="text" style="width:100%;" placeholder="橘中秘, 梅花谱, 精选" />
+            </div>
+            <div style="grid-column:1 / -1;">
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">专题简介</label>
+              <input id="packDescInput" type="text" style="width:100%;" placeholder="简短介绍本谱包收录范围与战术要点" />
+            </div>
+            <div style="grid-column:1 / -1;display:flex;gap:8px;justify-content:flex-end;">
+              <button type="button" id="cancelCreatePackBtn">取消</button>
+              <button type="submit" class="btn-primary">创建为草稿 (draft)</button>
+            </div>
+          </form>
+
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>专题标题 / Slug</th>
+                  <th>分类 / 标签</th>
+                  <th>开放等级</th>
+                  <th>版本 / 局数</th>
+                  <th>状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="contentPacksTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">每日一局 · 自动轮播题库池（零日常运营）</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">一次性批量导入一批精选残局（或用 <span class="mono">scripts/mine-puzzles.mjs</span> 自动挖题），服务端按日期全球同题确定性轮播，无须每天手工录入；兼容 <span class="mono">{"puzzles":[...]}</span> 或纯数组 JSON。</div>
+            </div>
+            <span id="puzzlePoolStatsBadge" class="badge badge-info">启用 0 / 共 0 题</span>
+          </div>
+
+          <form id="importPuzzlePoolForm" style="margin-bottom:16px;padding:14px;background:var(--bg);border:1px solid var(--border);border-radius:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+              <label style="font-size:12px;color:var(--muted);">批量导入题库 JSON（自动按局面+正解去重跳过已有题目）</label>
+              <input id="poolFileInput" type="file" accept=".json,application/json" style="font-size:12px;" />
+            </div>
+            <textarea id="poolJsonInput" rows="5" class="mono" style="width:100%;margin-bottom:10px;" placeholder='{"puzzles":[{"title":"白脸沉车","category":"tactics","difficulty":"进阶","stars":2,"fen":"4k4/3ap4/4a4/9/9/9/2R6/4C4/9/4K4 w - - 0 1","solutionIccs":["c3c9"],"hintIdea":"中炮牵制将士，沉车底部成杀","source":"精武残局库"}]}'></textarea>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="submit" class="btn-jade">批量校验并导入轮播题库池</button>
+            </div>
+          </form>
+
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>入池序号</th>
+                  <th>标题 / 出处</th>
+                  <th>难度 / 星级</th>
+                  <th>正解 ICCS</th>
+                  <th>轮播状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="puzzlePoolTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">节假日 / 专题活动 · 指定日期特辑（可选覆盖）</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">仅当某天需要强行指定特定主题题面时填写；未单独配置的日期，客户端会自动从上方「轮播题库池」确定性顺延抽题。</div>
+            </div>
+          </div>
+
+          <form id="upsertDailyPuzzleForm" style="margin-bottom:16px;padding:14px;background:var(--bg);border:1px solid var(--border);border-radius:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;">
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">日期 (YYYY-MM-DD, UTC+8)</label>
+              <input id="dpDateInput" type="date" class="mono" style="width:100%;" required />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">题目标题</label>
+              <input id="dpTitleInput" type="text" style="width:100%;" placeholder="如：白脸沉车 · 铁门栓" required />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">题库分类</label>
+              <select id="dpCategoryInput" style="width:100%;">
+                <option value="tactics">杀法战术 (tactics)</option>
+                <option value="ancient">古谱名局 (ancient)</option>
+                <option value="endgame">实战残局 (endgame)</option>
+              </select>
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">难度 / 星级</label>
+              <div style="display:flex;gap:6px;">
+                <select id="dpDifficultyInput" style="flex:1;">
+                  <option value="基础">基础</option>
+                  <option value="进阶" selected>进阶</option>
+                  <option value="高难">高难</option>
+                  <option value="宗师">宗师</option>
+                </select>
+                <select id="dpStarsInput" style="width:74px;">
+                  <option value="1">1★</option>
+                  <option value="2" selected>2★</option>
+                  <option value="3">3★</option>
+                  <option value="4">4★</option>
+                  <option value="5">5★</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">出处标签</label>
+              <input id="dpSourceInput" type="text" style="width:100%;" value="云端每日一局" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">发布状态</label>
+              <select id="dpStatusInput" style="width:100%;">
+                <option value="published">已发布 (published)</option>
+                <option value="draft">草稿 (draft)</option>
+              </select>
+            </div>
+            <div style="grid-column:1 / -1;">
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">初始局面 FEN</label>
+              <input id="dpFenInput" type="text" class="mono" style="width:100%;" placeholder="4k4/3ap4/4a4/9/9/9/2R6/4C4/9/4K4 w - - 0 1" required />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">先手方</label>
+              <select id="dpSideInput" style="width:100%;">
+                <option value="red">红先 (red)</option>
+                <option value="black">黑先 (black)</option>
+              </select>
+            </div>
+            <div style="grid-column:span 2;">
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">正解着法 ICCS（空格或逗号分隔，红黑交替，如 h7h9 e9d9）</label>
+              <input id="dpSolutionInput" type="text" class="mono" style="width:100%;" placeholder="c3c9" required />
+            </div>
+            <div style="grid-column:1 / -1;">
+              <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px;">解题思路提示（原创精简要点）</label>
+              <input id="dpHintInput" type="text" style="width:100%;" placeholder="简明扼要提示解题核心思路" />
+            </div>
+            <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;">
+              <button type="submit" class="btn-primary">保存并发布每日一局</button>
+            </div>
+          </form>
+
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>日期 / 版本</th>
+                  <th>标题 / 出处</th>
+                  <th>难度 / 星级</th>
+                  <th>正解 ICCS</th>
+                  <th>状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="dailyPuzzlesTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 6: Audit Logs -->
       <section id="tab-audit" class="hidden">
         <div class="panel">
           <div class="panel-header">
@@ -609,7 +815,7 @@
         document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         currentTab = btn.getAttribute('data-tab');
-        ['overview', 'users', 'codes', 'sync', 'audit'].forEach((t) => {
+        ['overview', 'users', 'codes', 'sync', 'content', 'audit'].forEach((t) => {
           document.getElementById('tab-' + t).classList.toggle('hidden', t !== currentTab);
         });
         loadCurrentTab();
@@ -622,6 +828,7 @@
         else if (currentTab === 'users') await loadUsers();
         else if (currentTab === 'codes') await loadCodes();
         else if (currentTab === 'sync') await loadSyncRecords();
+        else if (currentTab === 'content') await loadContentTab();
         else if (currentTab === 'audit') await loadAuditLogs();
       } catch (err) {
         showNotice(err.message, true);
@@ -638,6 +845,7 @@
         { label: '云端同步棋谱数', value: d.totalSyncedGames, sub: `全部同步实体共 ${d.totalSyncedRecords} 条` },
         { label: '云端数据存储占用', value: fmtBytes(d.totalSyncStorageBytes), sub: 'PostgreSQL JSONB 净荷' },
         { label: '兑换码已核销 / 总数', value: `${d.usedRedeemCodes} / ${d.totalRedeemCodes}`, sub: 'SHA-256 哈希核销' },
+        { label: '谱包 / 轮播题库 / 定时特辑', value: `${d.publishedPacks || 0} / ${d.enabledPoolPuzzles || 0} / ${d.publishedDailyPuzzles || 0}`, sub: '零运维轮播池 + 节日覆盖' },
       ];
       document.getElementById('overviewCards').innerHTML = cards.map((c) => `
         <div class="stat-card">
@@ -1023,7 +1231,417 @@
       });
     }
 
-    // Tab 5: Audit Logs
+    // Tab 5: Content Publishing (Official Packs & Daily Puzzles)
+    function todayUtc8DateStr() {
+      const utc8 = new Date(Date.now() + 8 * 3600 * 1000);
+      return utc8.toISOString().slice(0, 10);
+    }
+
+    document.getElementById('dpDateInput').value = todayUtc8DateStr();
+
+    document.getElementById('toggleCreatePackBtn').addEventListener('click', () => {
+      document.getElementById('createPackForm').classList.toggle('hidden');
+    });
+    document.getElementById('cancelCreatePackBtn').addEventListener('click', () => {
+      document.getElementById('createPackForm').classList.add('hidden');
+    });
+
+    document.getElementById('createPackForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const tags = document.getElementById('packTagsInput').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      try {
+        await api('/v1/admin/content/packs', {
+          method: 'POST',
+          body: JSON.stringify({
+            slug: document.getElementById('packSlugInput').value.trim(),
+            title: document.getElementById('packTitleInput').value.trim(),
+            subtitle: document.getElementById('packSubtitleInput').value.trim(),
+            description: document.getElementById('packDescInput').value.trim(),
+            category: document.getElementById('packCategoryInput').value,
+            tier: document.getElementById('packTierInput').value,
+            status: 'draft',
+            tags,
+          }),
+        });
+        document.getElementById('createPackForm').reset();
+        document.getElementById('createPackForm').classList.add('hidden');
+        showNotice('专题谱包草稿已创建，请点击「管理棋谱」批量导入 PGN 后发布', false);
+        loadContentPacks();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    });
+
+    document.getElementById('upsertDailyPuzzleForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const solutionIccs = document.getElementById('dpSolutionInput').value
+        .split(/[\s,，]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      try {
+        const res = await api('/v1/admin/content/daily-puzzles', {
+          method: 'POST',
+          body: JSON.stringify({
+            puzzleDate: document.getElementById('dpDateInput').value,
+            title: document.getElementById('dpTitleInput').value.trim(),
+            category: document.getElementById('dpCategoryInput').value,
+            difficulty: document.getElementById('dpDifficultyInput').value,
+            stars: Number(document.getElementById('dpStarsInput').value),
+            sourceLabel: document.getElementById('dpSourceInput').value.trim(),
+            status: document.getElementById('dpStatusInput').value,
+            fen: document.getElementById('dpFenInput').value.trim(),
+            sideToMove: document.getElementById('dpSideInput').value,
+            solutionIccs,
+            hint: document.getElementById('dpHintInput').value.trim(),
+          }),
+        });
+        showNotice(`每日一局 ${res.puzzle.puzzleDate} 已保存 (v${res.puzzle.version})`, false);
+        loadDailyPuzzles();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    });
+
+    document.getElementById('poolFileInput').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        document.getElementById('poolJsonInput').value = await file.text();
+        showNotice(`已载入文件 ${file.name}，点击下方按钮即可校验导入`, false);
+      } catch (err) {
+        showNotice('读取 JSON 文件失败', true);
+      }
+    });
+
+    document.getElementById('importPuzzlePoolForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const rawText = document.getElementById('poolJsonInput').value.trim();
+      if (!rawText) {
+        showNotice('请先粘贴 JSON 或选择 .json 文件', true);
+        return;
+      }
+      let puzzles;
+      try {
+        const parsed = JSON.parse(rawText);
+        puzzles = Array.isArray(parsed) ? parsed : parsed.puzzles;
+      } catch (err) {
+        showNotice('JSON 格式解析失败，请检查括号与引号', true);
+        return;
+      }
+      if (!Array.isArray(puzzles) || puzzles.length === 0) {
+        showNotice('JSON 中未找到非空 puzzles 数组', true);
+        return;
+      }
+      try {
+        const res = await api('/v1/admin/content/puzzle-pool/import', {
+          method: 'POST',
+          body: JSON.stringify({ puzzles }),
+        });
+        showNotice(
+          `题库池导入完成：新增 ${res.insertedCount} 题，跳过重复 ${res.skippedDuplicates} 题（共收到 ${res.totalReceived} 题）`,
+          false
+        );
+        document.getElementById('poolJsonInput').value = '';
+        document.getElementById('poolFileInput').value = '';
+        loadPuzzlePool();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    });
+
+    async function loadContentTab() {
+      await Promise.all([loadContentPacks(), loadPuzzlePool(), loadDailyPuzzles()]);
+    }
+
+    async function loadContentPacks() {
+      const d = await api('/v1/admin/content/packs');
+      const tbody = document.getElementById('contentPacksTableBody');
+      const packs = d.packs || [];
+      if (!packs.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">暂无云端专题谱包，点击右上角「新建官方谱包」创建</td></tr>';
+        return;
+      }
+      tbody.innerHTML = packs.map((p) => {
+        const statusBadge = p.status === 'published'
+          ? '<span class="badge badge-active">已发布</span>'
+          : p.status === 'archived'
+            ? '<span class="badge badge-banned">已下架</span>'
+            : '<span class="badge badge-free">草稿</span>';
+        const tierBadge = p.tier === 'member'
+          ? '<span class="badge badge-member">会员专享</span>'
+          : '<span class="badge badge-free">免费开放</span>';
+        const tagsHtml = (p.tags || []).map((t) => `<span class="badge badge-info" style="margin-right:4px;">${esc(t)}</span>`).join('');
+        const nextStatus = p.status === 'published' ? 'archived' : 'published';
+        const toggleLabel = p.status === 'published' ? '下架' : '立即发布';
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:600;">${esc(p.title)}</div>
+              <div class="mono" style="font-size:11px;color:var(--muted);">${esc(p.slug)}</div>
+              ${p.subtitle ? `<div style="font-size:11px;color:var(--muted);">${esc(p.subtitle)}</div>` : ''}
+            </td>
+            <td>
+              <div>${esc(p.category)}</div>
+              <div style="margin-top:4px;">${tagsHtml}</div>
+            </td>
+            <td>${tierBadge}</td>
+            <td class="mono">v${esc(p.version)} · ${esc(p.gameCount)} 局</td>
+            <td>${statusBadge}</td>
+            <td>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" data-pack-games="${esc(p.id)}" data-pack-title="${esc(p.title)}">管理棋谱</button>
+                <button type="button" class="${p.status === 'published' ? '' : 'btn-jade'}" data-pack-status="${esc(nextStatus)}" data-pack-id="${esc(p.id)}">${esc(toggleLabel)}</button>
+                <button type="button" class="btn-danger" data-pack-del="${esc(p.id)}">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      tbody.querySelectorAll('button[data-pack-games]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          openPackGamesModal(btn.getAttribute('data-pack-games'), btn.getAttribute('data-pack-title'));
+        });
+      });
+
+      tbody.querySelectorAll('button[data-pack-status]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const pid = btn.getAttribute('data-pack-id');
+          const next = btn.getAttribute('data-pack-status');
+          try {
+            await api(`/v1/admin/content/packs/${encodeURIComponent(pid)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ status: next }),
+            });
+            showNotice(`谱包状态已切换为 ${next}`, false);
+            loadContentPacks();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+
+      tbody.querySelectorAll('button[data-pack-del]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const pid = btn.getAttribute('data-pack-del');
+          try {
+            await api(`/v1/admin/content/packs/${encodeURIComponent(pid)}`, { method: 'DELETE' });
+            showNotice('已删除专题谱包', false);
+            loadContentPacks();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+    }
+
+    async function openPackGamesModal(packId, packTitle) {
+      const d = await api(`/v1/admin/content/packs/${encodeURIComponent(packId)}/games`);
+      const games = d.games || [];
+      const rows = games.map((g, idx) => `
+        <tr>
+          <td class="mono">${idx + 1}</td>
+          <td>
+            <div style="font-weight:600;">${esc(g.title)}</div>
+            <div style="font-size:11px;color:var(--muted);">${esc(g.redPlayer)} vs ${esc(g.blackPlayer)} · ${esc(g.openingTag || g.event || '-')}</div>
+          </td>
+          <td class="mono" style="font-size:11px;">${esc(g.result)}<br/><span style="color:var(--muted);">${esc(g.fingerprint)}</span></td>
+          <td><button type="button" class="btn-danger pack-game-del-btn" data-gid="${esc(g.id)}">移除</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:16px;">该谱包尚无棋谱，请在上方粘贴或上传 .pgn 文件导入</td></tr>';
+
+      openModal(`管理谱包棋谱 · ${packTitle} (${games.length} 局)`, `
+        <form id="packImportForm" style="margin-bottom:16px;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;color:var(--gold);">批量导入 PGN（自动拆分多局并按指纹去重）</strong>
+            <input id="packPgnFileInput" type="file" accept=".pgn,.txt" style="font-size:12px;" />
+          </div>
+          <textarea id="packPgnTextarea" class="mono" rows="6" style="width:100%;margin-bottom:8px;" placeholder='[Event "橘中秘顺炮"]&#10;[Red "橘中秘传谱"]&#10;[Black "古谱"]&#10;[Result "1-0"]&#10;&#10;1. h2e2 h9g7 2. h0g2 i9h9 1-0'></textarea>
+          <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+            <input id="packImportTagsInput" type="text" placeholder="附加统一标签（逗号分隔，可选）" style="flex:1;min-width:200px;" />
+            <button type="submit" class="btn-primary">解析并入库</button>
+          </div>
+        </form>
+        <table>
+          <thead><tr><th>#</th><th>对局信息</th><th>结果 / 指纹</th><th>操作</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `);
+
+      document.getElementById('packPgnFileInput').addEventListener('change', (ev) => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          document.getElementById('packPgnTextarea').value = String(reader.result || '');
+        };
+        reader.readAsText(file, 'utf-8');
+      });
+
+      document.getElementById('packImportForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const pgnText = document.getElementById('packPgnTextarea').value;
+        const defaultTags = document.getElementById('packImportTagsInput').value
+          .split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+        try {
+          const res = await api(`/v1/admin/content/packs/${encodeURIComponent(packId)}/games`, {
+            method: 'POST',
+            body: JSON.stringify({ pgnText, defaultTags }),
+          });
+          showNotice(`导入成功 ${res.imported} 局，跳过重复 ${res.skippedDuplicates} 局（当前 v${res.packVersion} 共 ${res.totalGames} 局）`, false);
+          await openPackGamesModal(packId, packTitle);
+          loadContentPacks();
+        } catch (err) {
+          showNotice(err.message, true);
+        }
+      });
+
+      document.querySelectorAll('.pack-game-del-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const gid = btn.getAttribute('data-gid');
+          try {
+            await api(`/v1/admin/content/packs/${encodeURIComponent(packId)}/games/${encodeURIComponent(gid)}`, { method: 'DELETE' });
+            showNotice('已移除该局棋谱', false);
+            await openPackGamesModal(packId, packTitle);
+            loadContentPacks();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+    }
+
+    async function loadPuzzlePool() {
+      const d = await api('/v1/admin/content/puzzle-pool');
+      const badge = document.getElementById('puzzlePoolStatsBadge');
+      badge.textContent = `启用 ${d.enabledCount || 0} / 共 ${d.totalCount || 0} 题`;
+      const tbody = document.getElementById('puzzlePoolTableBody');
+      const items = d.puzzles || [];
+      if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">轮播题库池为空，请上方批量导入精选残局 JSON 或使用 scripts/mine-puzzles.mjs 自动挖题</td></tr>';
+        return;
+      }
+      tbody.innerHTML = items.map((p) => {
+        const stBadge = p.enabled
+          ? '<span class="badge badge-active">已启用</span>'
+          : '<span class="badge badge-free">已停用</span>';
+        const nextEnabled = !p.enabled;
+        const toggleLabel = p.enabled ? '停用' : '启用';
+        return `
+          <tr>
+            <td class="mono">#${esc(p.poolOrder)}</td>
+            <td>
+              <div style="font-weight:600;">${esc(p.title)}</div>
+              <div style="font-size:11px;color:var(--muted);">${esc(p.sourceLabel)} · ${esc(p.category)}</div>
+            </td>
+            <td>${esc(p.difficulty)} · ${esc(p.stars)}★</td>
+            <td class="mono" style="font-size:12px;">${esc((p.solutionIccs || []).join(' '))}</td>
+            <td>${stBadge}</td>
+            <td>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="${p.enabled ? '' : 'btn-jade'}" data-pool-id="${esc(p.id)}" data-pool-enabled="${nextEnabled}">${toggleLabel}</button>
+                <button type="button" class="btn-danger" data-pool-del="${esc(p.id)}">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      tbody.querySelectorAll('button[data-pool-enabled]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-pool-id');
+          const enabled = btn.getAttribute('data-pool-enabled') === 'true';
+          try {
+            await api(`/v1/admin/content/puzzle-pool/${encodeURIComponent(id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ enabled }),
+            });
+            showNotice(enabled ? '已重新启用该题参与每日轮播' : '已暂停该题参与轮播', false);
+            loadPuzzlePool();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+
+      tbody.querySelectorAll('button[data-pool-del]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-pool-del');
+          try {
+            await api(`/v1/admin/content/puzzle-pool/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            showNotice('已从轮播题库移除该残局', false);
+            loadPuzzlePool();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+    }
+
+    async function loadDailyPuzzles() {
+      const d = await api('/v1/admin/content/daily-puzzles');
+      const tbody = document.getElementById('dailyPuzzlesTableBody');
+      const items = d.puzzles || [];
+      if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">暂无云端每日一局，客户端当前自动兜底内置题库</td></tr>';
+        return;
+      }
+      tbody.innerHTML = items.map((p) => {
+        const stBadge = p.status === 'published'
+          ? '<span class="badge badge-active">已发布</span>'
+          : '<span class="badge badge-free">草稿</span>';
+        return `
+          <tr>
+            <td class="mono">${esc(p.puzzleDate)} <span style="color:var(--muted);">v${esc(p.version)}</span></td>
+            <td>
+              <div style="font-weight:600;">${esc(p.title)}</div>
+              <div style="font-size:11px;color:var(--muted);">${esc(p.sourceLabel)} · ${esc(p.category)}</div>
+            </td>
+            <td>${esc(p.difficulty)} · ${esc(p.stars)}★</td>
+            <td class="mono" style="font-size:12px;">${esc((p.solutionIccs || []).join(' '))}</td>
+            <td>${stBadge}</td>
+            <td>
+              <div style="display:flex;gap:6px;">
+                <button type="button" data-dp-edit='${esc(JSON.stringify(p))}'>载入编辑</button>
+                <button type="button" class="btn-danger" data-dp-del="${esc(p.id)}">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      tbody.querySelectorAll('button[data-dp-edit]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const p = JSON.parse(btn.getAttribute('data-dp-edit'));
+          document.getElementById('dpDateInput').value = p.puzzleDate;
+          document.getElementById('dpTitleInput').value = p.title;
+          document.getElementById('dpCategoryInput').value = p.category || 'tactics';
+          document.getElementById('dpDifficultyInput').value = p.difficulty || '进阶';
+          document.getElementById('dpStarsInput').value = String(p.stars || 2);
+          document.getElementById('dpSourceInput').value = p.sourceLabel || '';
+          document.getElementById('dpStatusInput').value = p.status || 'published';
+          document.getElementById('dpFenInput').value = p.fen || '';
+          document.getElementById('dpSideInput').value = p.sideToMove || 'red';
+          document.getElementById('dpSolutionInput').value = (p.solutionIccs || []).join(' ');
+          document.getElementById('dpHintInput').value = p.hint || '';
+        });
+      });
+
+      tbody.querySelectorAll('button[data-dp-del]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-dp-del');
+          try {
+            await api(`/v1/admin/content/daily-puzzles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            showNotice('已删除每日一局', false);
+            loadDailyPuzzles();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        });
+      });
+    }
+
+    // Tab 6: Audit Logs
     async function loadAuditLogs() {
       const d = await api('/v1/admin/audit-logs?limit=80');
       const tbody = document.getElementById('auditTableBody');

@@ -752,3 +752,447 @@ async fn admin_security_disabled_loopback_and_brute_force_lockout() {
     let res_ok = app_pub.oneshot(req_ok).await.unwrap();
     assert_eq!(res_ok.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn content_daily_puzzle_rejects_invalid_date_param() {
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/v1/content/daily-puzzle?date=not-a-date",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let prob: ProblemDetails = serde_json::from_slice(&body).unwrap();
+    assert_eq!(prob.code, "invalid_date");
+}
+
+#[tokio::test]
+#[ignore = "requires running Postgres instance (XQS_TEST_DATABASE_URL)"]
+async fn e2e_content_packs_and_daily_puzzle_lifecycle() {
+    let url = std::env::var("XQS_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://xqs:xqs@localhost:5432/xqs".to_string());
+    let pool = lazy_pg_pool(&url).unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let mut cfg = test_config(&url, true);
+    cfg.admin_token = Some("admin_secret_key_for_content_test_256bit_0123456789".to_string());
+    let app = build_app(cfg).unwrap();
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let slug = format!("smoke-pack-{tag}");
+
+    // 1. Create a free user + a member user via weapp login + admin grant.
+    let (st_free, _, free_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/weapp/login",
+        None,
+        Some(json!({
+            "code": format!("dev:wx_content_free_{tag}"),
+            "deviceId": format!("weapp-cfree-{tag}"),
+            "deviceName": "微信小程序",
+            "appVersion": "1.0.0"
+        })),
+    )
+    .await;
+    assert_eq!(st_free, StatusCode::OK);
+    let free_auth: AuthResponse = serde_json::from_slice(&free_body).unwrap();
+
+    let (st_mem, _, mem_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/weapp/login",
+        None,
+        Some(json!({
+            "code": format!("dev:wx_content_mem_{tag}"),
+            "deviceId": format!("weapp-cmem-{tag}"),
+            "deviceName": "微信小程序",
+            "appVersion": "1.0.0"
+        })),
+    )
+    .await;
+    assert_eq!(st_mem, StatusCode::OK);
+    let mem_auth: AuthResponse = serde_json::from_slice(&mem_body).unwrap();
+
+    // 2. Admin login + grant membership to mem_auth.
+    let (st_adm, _, adm_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/admin/login",
+        None,
+        Some(json!({ "token": "admin_secret_key_for_content_test_256bit_0123456789" })),
+    )
+    .await;
+    assert_eq!(st_adm, StatusCode::OK);
+    let adm_sess = serde_json::from_slice::<Value>(&adm_body).unwrap()["sessionToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_grant, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/admin/users/{}/entitlements", mem_auth.user.user_id),
+        Some(&adm_sess),
+        Some(json!({ "planCode": "member", "durationDays": 30 })),
+    )
+    .await;
+    assert_eq!(st_grant, StatusCode::OK);
+
+    // 3. Admin creates draft pack, batch imports 2 PGNs (with 1 duplicate -> 2 imported, 1 skipped).
+    let (st_cr, _, body_cr) = send_json(
+        &app,
+        Method::POST,
+        "/v1/admin/content/packs",
+        Some(&adm_sess),
+        Some(json!({
+            "slug": slug,
+            "title": "烟雾测试古谱包",
+            "category": "classic",
+            "tier": "free",
+            "tags": ["测试", "古谱"]
+        })),
+    )
+    .await;
+    assert_eq!(st_cr, StatusCode::CREATED);
+    let pack_id = serde_json::from_slice::<Value>(&body_cr).unwrap()["pack"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let pgn_batch = r#"
+[Event "橘中秘顺炮"]
+[Red "橘中秘"]
+[Black "古谱"]
+[Result "1-0"]
+
+1. h2e2 h9g7 2. h0g2 1-0
+
+[Event "橘中秘顺炮重复"]
+[Red "橘中秘"]
+[Black "古谱"]
+[Result "1-0"]
+
+1. H2-E2 H9-G7 2. H0-G2 1-0
+
+[Event "梅花谱屏风马"]
+[Red "梅花谱"]
+[Black "王再越"]
+[Result "0-1"]
+
+1. h2e2 h9g7 2. h0g2 g6g5 0-1
+"#;
+    let (st_imp, _, body_imp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/admin/content/packs/{pack_id}/games"),
+        Some(&adm_sess),
+        Some(json!({ "pgnText": pgn_batch, "defaultOpeningTag": "中炮测试" })),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::OK);
+    let imp_val: Value = serde_json::from_slice(&body_imp).unwrap();
+    assert_eq!(imp_val["imported"], json!(2));
+    assert_eq!(imp_val["skippedDuplicates"], json!(1));
+    assert_eq!(imp_val["totalGames"], json!(2));
+
+    // Draft pack is not yet visible to clients.
+    let (st_hidden, _, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/content/packs/{slug}/games"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_hidden, StatusCode::NOT_FOUND);
+
+    // 4. Admin publishes free pack -> unauthenticated client pulls games cleanly.
+    let (st_pub, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/v1/admin/content/packs/{pack_id}"),
+        Some(&adm_sess),
+        Some(json!({ "status": "published" })),
+    )
+    .await;
+    assert_eq!(st_pub, StatusCode::OK);
+
+    let (st_list, _, body_list) =
+        send_json(&app, Method::GET, "/v1/content/packs", None, None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let packs_arr = serde_json::from_slice::<Value>(&body_list).unwrap()["packs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(packs_arr
+        .iter()
+        .any(|p| p["slug"] == json!(slug) && p["entitled"] == json!(true)));
+
+    let (st_games, _, body_games) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/content/packs/{slug}/games"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_games, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body_games).unwrap()["games"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 5. Switch tier to 'member' -> free user blocked (403 membership_required), member succeeds (200).
+    let (st_tier, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/v1/admin/content/packs/{pack_id}"),
+        Some(&adm_sess),
+        Some(json!({ "tier": "member" })),
+    )
+    .await;
+    assert_eq!(st_tier, StatusCode::OK);
+
+    let (st_free_block, _, body_free_block) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/content/packs/{slug}/games"),
+        Some(&free_auth.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_free_block, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<ProblemDetails>(&body_free_block)
+            .unwrap()
+            .code,
+        "membership_required"
+    );
+
+    let (st_mem_ok, _, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/content/packs/{slug}/games"),
+        Some(&mem_auth.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_mem_ok, StatusCode::OK);
+
+    // 6. Admin publishes daily puzzle for 2099-01-01 & client retrieves it.
+    let (st_dp, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/admin/content/daily-puzzles",
+        Some(&adm_sess),
+        Some(json!({
+            "puzzleDate": "2099-01-01",
+            "title": "测试铁门栓",
+            "difficulty": "进阶",
+            "stars": 2,
+            "fen": "4k4/3ap4/4a4/9/9/9/2R6/4C4/9/4K4 w - - 0 1",
+            "solutionIccs": ["c3c9"],
+            "hint": "车沉底绝杀"
+        })),
+    )
+    .await;
+    assert_eq!(st_dp, StatusCode::OK);
+
+    let (st_dp_get, _, body_dp_get) = send_json(
+        &app,
+        Method::GET,
+        "/v1/content/daily-puzzle?date=2099-01-01",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_dp_get, StatusCode::OK);
+    let dp_val = serde_json::from_slice::<Value>(&body_dp_get).unwrap();
+    assert_eq!(dp_val["puzzle"]["title"], json!("测试铁门栓"));
+
+    // 7. Admin batch imports 2 puzzles into puzzle_pool (supporting hintIdea/source aliases),
+    //    verifies duplicate skipping, deterministic rotation across 2 consecutive days,
+    //    manual override precedence, and PATCH/DELETE lifecycle.
+    let pool_fen_1 = "3ak4/4a4/9/9/9/9/9/4C4/3R5/4K4 w - - 0 1";
+    let pool_fen_2 = "4k4/4a4/3a5/9/9/9/9/4C4/5R3/4K4 w - - 0 1";
+    let (st_imp, _, body_imp) = send_json(
+        &app,
+        Method::POST,
+        "/v1/admin/content/puzzle-pool/import",
+        Some(&adm_sess),
+        Some(json!({
+            "puzzles": [
+                {
+                    "title": "__smoke_pool_1",
+                    "category": "tactics",
+                    "difficulty": "基础",
+                    "stars": 1,
+                    "fen": pool_fen_1,
+                    "solutionIccs": ["d1d9"],
+                    "hintIdea": "沉车叫将",
+                    "source": "自动化测试池"
+                },
+                {
+                    "title": "__smoke_pool_2",
+                    "category": "tactics",
+                    "difficulty": "进阶",
+                    "stars": 2,
+                    "fen": pool_fen_2,
+                    "solutionIccs": ["f1f9"],
+                    "hint": "右侧沉车",
+                    "sourceLabel": "自动化测试池"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::OK);
+    let imp_val = serde_json::from_slice::<Value>(&body_imp).unwrap();
+    assert_eq!(imp_val["insertedCount"], json!(2));
+    assert_eq!(imp_val["skippedDuplicates"], json!(0));
+
+    // Re-importing the exact same puzzles (ignoring dash/case) skips duplicates cleanly.
+    let (st_dup, _, body_dup) = send_json(
+        &app,
+        Method::POST,
+        "/v1/admin/content/puzzle-pool/import",
+        Some(&adm_sess),
+        Some(json!({
+            "puzzles": [
+                {
+                    "title": "__smoke_pool_1_dup",
+                    "fen": pool_fen_1,
+                    "solutionIccs": ["D1-D9"]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::OK);
+    let dup_val = serde_json::from_slice::<Value>(&body_dup).unwrap();
+    assert_eq!(dup_val["insertedCount"], json!(0));
+    assert_eq!(dup_val["skippedDuplicates"], json!(1));
+
+    // Consecutive dates without manual override deterministically select distinct pool puzzles.
+    let (st_rot1_a, _, body_rot1_a) = send_json(
+        &app,
+        Method::GET,
+        "/v1/content/daily-puzzle?date=2098-06-01",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_rot1_a, StatusCode::OK);
+    let rot1_a = serde_json::from_slice::<Value>(&body_rot1_a).unwrap();
+
+    let (st_rot1_b, _, body_rot1_b) = send_json(
+        &app,
+        Method::GET,
+        "/v1/content/daily-puzzle?date=2098-06-01",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_rot1_b, StatusCode::OK);
+    let rot1_b = serde_json::from_slice::<Value>(&body_rot1_b).unwrap();
+    assert_eq!(rot1_a["puzzle"]["id"], rot1_b["puzzle"]["id"]);
+
+    let (st_rot2, _, body_rot2) = send_json(
+        &app,
+        Method::GET,
+        "/v1/content/daily-puzzle?date=2098-06-02",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_rot2, StatusCode::OK);
+    let rot2 = serde_json::from_slice::<Value>(&body_rot2).unwrap();
+    assert_ne!(rot1_a["puzzle"]["id"], rot2["puzzle"]["id"]);
+
+    // Manual daily_puzzles date override keeps highest precedence even with pool populated.
+    let (st_ovr, _, body_ovr) = send_json(
+        &app,
+        Method::GET,
+        "/v1/content/daily-puzzle?date=2099-01-01",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_ovr, StatusCode::OK);
+    let ovr_val = serde_json::from_slice::<Value>(&body_ovr).unwrap();
+    assert_eq!(ovr_val["puzzle"]["title"], json!("测试铁门栓"));
+
+    // List pool, PATCH one item's enabled status, and DELETE the two smoke items via admin API.
+    let (st_plist, _, body_plist) = send_json(
+        &app,
+        Method::GET,
+        "/v1/admin/content/puzzle-pool?limit=50",
+        Some(&adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_plist, StatusCode::OK);
+    let plist_val = serde_json::from_slice::<Value>(&body_plist).unwrap();
+    let smoke_ids: Vec<String> = plist_val["puzzles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| {
+            p["title"]
+                .as_str()
+                .map(|t| t.starts_with("__smoke_pool_"))
+                .unwrap_or(false)
+        })
+        .filter_map(|p| p["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(smoke_ids.len(), 2);
+
+    let (st_patch_p, _, body_patch_p) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/v1/admin/content/puzzle-pool/{}", smoke_ids[0]),
+        Some(&adm_sess),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_patch_p, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body_patch_p).unwrap()["puzzle"]["enabled"],
+        json!(false)
+    );
+
+    for sid in &smoke_ids {
+        let (st_del_p, _, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/v1/admin/content/puzzle-pool/{sid}"),
+            Some(&adm_sess),
+            None,
+        )
+        .await;
+        assert_eq!(st_del_p, StatusCode::NO_CONTENT);
+    }
+
+    // Clean up test rows so shared DB stays tidy.
+    let _ = sqlx::query("DELETE FROM puzzle_pool WHERE title LIKE '__smoke_pool_%'")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM content_packs WHERE slug = $1")
+        .bind(&slug)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM daily_puzzles WHERE puzzle_date = '2099-01-01'")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(free_auth.user.user_id)
+        .bind(mem_auth.user.user_id)
+        .execute(&pool)
+        .await;
+}

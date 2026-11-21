@@ -18,17 +18,19 @@ use axum::http::header::{
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+use xq_sync_proto::game_fingerprint;
 
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::routes::account::hash_redeem_code;
+use crate::routes::content::{normalize_iccs_move, parse_pgn_batch, puzzle_fingerprint};
 use crate::services::entitlements::load_effective_entitlement_pool;
 use crate::state::AppState;
 
@@ -336,6 +338,9 @@ pub struct AdminOverviewResponse {
     pub total_sync_storage_bytes: i64,
     pub total_redeem_codes: i64,
     pub used_redeem_codes: i64,
+    pub published_packs: i64,
+    pub published_daily_puzzles: i64,
+    pub enabled_pool_puzzles: i64,
     pub access_mode: String,
     pub wx_configured: bool,
     pub smtp_configured: bool,
@@ -403,6 +408,24 @@ pub async fn get_overview(
     .fetch_one(&state.db)
     .await?;
 
+    let published_packs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM content_packs WHERE status = 'published'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+
+    let published_daily_puzzles: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM daily_puzzles WHERE status = 'published'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+
+    let enabled_pool_puzzles: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM puzzle_pool WHERE enabled = true")
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+
     Ok(Json(AdminOverviewResponse {
         total_users: user_row.get("total_users"),
         active_users: user_row.get("active_users"),
@@ -414,6 +437,9 @@ pub async fn get_overview(
         total_sync_storage_bytes: sync_row.get("total_bytes"),
         total_redeem_codes: code_row.get("total_codes"),
         used_redeem_codes: code_row.get("used_codes"),
+        published_packs,
+        published_daily_puzzles,
+        enabled_pool_puzzles,
         access_mode: state.config.admin_access_mode.clone(),
         wx_configured: state.config.wx_appid.is_some() && state.config.wx_secret.is_some(),
         smtp_configured: state.config.smtp_host.is_some() && state.config.smtp_user.is_some(),
@@ -1615,4 +1641,1395 @@ pub async fn list_audit_logs(
         .collect();
 
     Ok(Json(AdminAuditListResponse { logs }))
+}
+
+// ============================================================================
+// Admin Content Publishing: Official Curated Packs & Daily Puzzles
+// ============================================================================
+
+fn validate_pack_slug(raw: &str) -> Result<String, ApiError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if !(2..=64).contains(&s.len())
+        || !s
+            .bytes()
+            .next()
+            .map(|b| b.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_slug",
+            "slug 须为 2-64 位小写字母/数字开头的 [a-z0-9_-]",
+        ));
+    }
+    Ok(s)
+}
+
+fn validate_pack_category(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.trim() {
+        "classic" => Ok("classic"),
+        "tournament" => Ok("tournament"),
+        "opening" => Ok("opening"),
+        "endgame" => Ok("endgame"),
+        "master" => Ok("master"),
+        _ => Err(ApiError::bad_request(
+            "invalid_category",
+            "category 须为 classic / tournament / opening / endgame / master",
+        )),
+    }
+}
+
+fn validate_pack_tier(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.trim() {
+        "free" => Ok("free"),
+        "member" => Ok("member"),
+        _ => Err(ApiError::bad_request(
+            "invalid_tier",
+            "tier 须为 free 或 member",
+        )),
+    }
+}
+
+fn validate_pack_status(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.trim() {
+        "draft" => Ok("draft"),
+        "published" => Ok("published"),
+        "archived" => Ok("archived"),
+        _ => Err(ApiError::bad_request(
+            "invalid_status",
+            "status 须为 draft / published / archived",
+        )),
+    }
+}
+
+fn clean_string_list(items: Option<Vec<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(list) = items {
+        for s in list {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn parse_tags_value(val: Value) -> Vec<String> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminContentPackDto {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub category: String,
+    pub tier: String,
+    pub version: i64,
+    pub status: String,
+    pub tags: Vec<String>,
+    pub game_count: i32,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub published_at: Option<i64>,
+}
+
+fn row_to_admin_pack(r: &sqlx::postgres::PgRow) -> AdminContentPackDto {
+    let created: DateTime<Utc> = r.get("created_at");
+    let updated: DateTime<Utc> = r.get("updated_at");
+    let published: Option<DateTime<Utc>> = r.get("published_at");
+    AdminContentPackDto {
+        id: r.get("id"),
+        slug: r.get("slug"),
+        title: r.get("title"),
+        subtitle: r.get("subtitle"),
+        description: r.get("description"),
+        category: r.get("category"),
+        tier: r.get("tier"),
+        version: r.get("version"),
+        status: r.get("status"),
+        tags: parse_tags_value(r.get("tags")),
+        game_count: r.get("game_count"),
+        created_at: created.timestamp_millis(),
+        updated_at: updated.timestamp_millis(),
+        published_at: published.map(|d| d.timestamp_millis()),
+    }
+}
+
+#[derive(Serialize)]
+pub struct AdminContentPackListResponse {
+    pub packs: Vec<AdminContentPackDto>,
+}
+
+pub async fn admin_list_content_packs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminContentPackListResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id, slug, title, subtitle, description, category, tier, version, status,
+               tags, game_count, created_at, updated_at, published_at
+        FROM content_packs
+        ORDER BY updated_at DESC, created_at DESC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let packs = rows.iter().map(row_to_admin_pack).collect();
+    Ok(Json(AdminContentPackListResponse { packs }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminCreatePackRequest {
+    pub slug: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub tier: Option<String>,
+    pub status: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+pub struct AdminPackMutationResponse {
+    pub pack: AdminContentPackDto,
+}
+
+pub async fn admin_create_content_pack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminCreatePackRequest>,
+) -> Result<(StatusCode, Json<AdminPackMutationResponse>), ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let slug = validate_pack_slug(&req.slug)?;
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("invalid_title", "专题标题不能为空"));
+    }
+    let category = validate_pack_category(req.category.as_deref().unwrap_or("classic"))?;
+    let tier = validate_pack_tier(req.tier.as_deref().unwrap_or("free"))?;
+    let status = validate_pack_status(req.status.as_deref().unwrap_or("draft"))?;
+    let subtitle = req.subtitle.as_deref().unwrap_or("").trim();
+    let description = req.description.as_deref().unwrap_or("").trim();
+    let tags = json!(clean_string_list(req.tags));
+    let published_at: Option<DateTime<Utc>> = (status == "published").then(Utc::now);
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO content_packs (slug, title, subtitle, description, category, tier, status, tags, published_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING id, slug, title, subtitle, description, category, tier, version, status,
+                  tags, game_count, created_at, updated_at, published_at
+        "#,
+    )
+    .bind(&slug)
+    .bind(title)
+    .bind(subtitle)
+    .bind(description)
+    .bind(category)
+    .bind(tier)
+    .bind(status)
+    .bind(&tags)
+    .bind(published_at)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.code().as_deref() == Some("23505") {
+                return ApiError::conflict("slug_exists", "该 slug 已被占用");
+            }
+        }
+        ApiError::from(e)
+    })?;
+
+    let pack = row_to_admin_pack(&row);
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_create_content_pack",
+        &ip,
+        json!({ "packId": pack.id, "slug": pack.slug, "status": pack.status, "tier": pack.tier }),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AdminPackMutationResponse { pack }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPatchPackRequest {
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub tier: Option<String>,
+    pub status: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+pub async fn admin_patch_content_pack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(pack_id): Path<Uuid>,
+    Json(req): Json<AdminPatchPackRequest>,
+) -> Result<Json<AdminPackMutationResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+
+    let existing = sqlx::query(
+        r#"
+        SELECT title, subtitle, description, category, tier, status, tags, published_at
+        FROM content_packs
+        WHERE id = $1
+        "#,
+    )
+    .bind(pack_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("pack_not_found", "专题谱包不存在"))?;
+
+    let next_title = match req.title {
+        Some(t) => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("invalid_title", "标题不能为空"));
+            }
+            trimmed.to_string()
+        }
+        None => existing.get("title"),
+    };
+    let next_subtitle: String = req
+        .subtitle
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.get("subtitle"));
+    let next_description: String = req
+        .description
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.get("description"));
+    let next_category = match req.category {
+        Some(c) => validate_pack_category(&c)?.to_string(),
+        None => existing.get("category"),
+    };
+    let next_tier = match req.tier {
+        Some(t) => validate_pack_tier(&t)?.to_string(),
+        None => existing.get("tier"),
+    };
+    let next_status = match req.status {
+        Some(s) => validate_pack_status(&s)?.to_string(),
+        None => existing.get("status"),
+    };
+    let next_tags: Value = match req.tags {
+        Some(tags) => json!(clean_string_list(Some(tags))),
+        None => existing.get("tags"),
+    };
+    let prev_pub: Option<DateTime<Utc>> = existing.get("published_at");
+    let next_pub = if next_status == "published" {
+        Some(prev_pub.unwrap_or_else(Utc::now))
+    } else {
+        prev_pub
+    };
+
+    let row = sqlx::query(
+        r#"
+        UPDATE content_packs
+        SET title = $1,
+            subtitle = $2,
+            description = $3,
+            category = $4,
+            tier = $5,
+            status = $6,
+            tags = $7,
+            published_at = $8,
+            version = version + 1,
+            updated_at = now()
+        WHERE id = $9
+        RETURNING id, slug, title, subtitle, description, category, tier, version, status,
+                  tags, game_count, created_at, updated_at, published_at
+        "#,
+    )
+    .bind(&next_title)
+    .bind(&next_subtitle)
+    .bind(&next_description)
+    .bind(&next_category)
+    .bind(&next_tier)
+    .bind(&next_status)
+    .bind(&next_tags)
+    .bind(next_pub)
+    .bind(pack_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    let pack = row_to_admin_pack(&row);
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_patch_content_pack",
+        &ip,
+        json!({ "packId": pack.id, "slug": pack.slug, "status": pack.status, "version": pack.version }),
+    )
+    .await;
+
+    Ok(Json(AdminPackMutationResponse { pack }))
+}
+
+pub async fn admin_delete_content_pack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(pack_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let affected = sqlx::query("DELETE FROM content_packs WHERE id = $1")
+        .bind(pack_id)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found("pack_not_found", "专题谱包不存在"));
+    }
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_delete_content_pack",
+        &ip,
+        json!({ "packId": pack_id }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPackGameRowDto {
+    pub id: Uuid,
+    pub sort_order: i32,
+    pub title: String,
+    pub red_player: String,
+    pub black_player: String,
+    pub event: String,
+    pub game_date: String,
+    pub result: String,
+    pub opening_tag: String,
+    pub start_fen: String,
+    pub moves_uci: String,
+    pub pgn: String,
+    pub fingerprint: String,
+    pub tags: Vec<String>,
+    pub notes: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct AdminPackGamesListResponse {
+    pub games: Vec<AdminPackGameRowDto>,
+}
+
+pub async fn admin_list_content_pack_games(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(pack_id): Path<Uuid>,
+) -> Result<Json<AdminPackGamesListResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id, sort_order, title, red_player, black_player, event, game_date, result,
+               opening_tag, start_fen, moves_uci, pgn, fingerprint, tags, notes, created_at
+        FROM content_pack_games
+        WHERE pack_id = $1
+        ORDER BY sort_order ASC, created_at ASC
+        "#,
+    )
+    .bind(pack_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let games = rows
+        .into_iter()
+        .map(|r| {
+            let created: DateTime<Utc> = r.get("created_at");
+            AdminPackGameRowDto {
+                id: r.get("id"),
+                sort_order: r.get("sort_order"),
+                title: r.get("title"),
+                red_player: r.get("red_player"),
+                black_player: r.get("black_player"),
+                event: r.get("event"),
+                game_date: r.get("game_date"),
+                result: r.get("result"),
+                opening_tag: r.get("opening_tag"),
+                start_fen: r.get("start_fen"),
+                moves_uci: r.get("moves_uci"),
+                pgn: r.get("pgn"),
+                fingerprint: r.get("fingerprint"),
+                tags: parse_tags_value(r.get("tags")),
+                notes: r.get("notes"),
+                created_at: created.timestamp_millis(),
+            }
+        })
+        .collect();
+
+    Ok(Json(AdminPackGamesListResponse { games }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSingleGameInput {
+    pub title: Option<String>,
+    pub red_player: Option<String>,
+    pub black_player: Option<String>,
+    pub event: Option<String>,
+    pub game_date: Option<String>,
+    pub result: Option<String>,
+    pub opening_tag: Option<String>,
+    pub start_fen: Option<String>,
+    pub pgn: String,
+    pub tags: Option<Vec<String>>,
+    pub notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminImportPackGamesRequest {
+    pub pgn_text: Option<String>,
+    pub game: Option<AdminSingleGameInput>,
+    pub default_opening_tag: Option<String>,
+    pub default_tags: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminImportPackGamesResponse {
+    pub imported: usize,
+    pub skipped_duplicates: usize,
+    pub total_games: i32,
+    pub pack_version: i64,
+}
+
+pub async fn admin_import_content_pack_games(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(pack_id): Path<Uuid>,
+    Json(req): Json<AdminImportPackGamesRequest>,
+) -> Result<Json<AdminImportPackGamesResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+
+    let mut parsed_items: Vec<(crate::routes::content::ParsedPgnGame, Vec<String>, String)> =
+        Vec::new();
+    let default_tags = clean_string_list(req.default_tags);
+    let default_opening = req.default_opening_tag.as_deref().unwrap_or("").trim();
+
+    if let Some(pgn_text) = req
+        .pgn_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for mut parsed in parse_pgn_batch(pgn_text) {
+            if parsed.opening_tag.is_empty() && !default_opening.is_empty() {
+                parsed.opening_tag = default_opening.to_string();
+            }
+            parsed_items.push((parsed, default_tags.clone(), String::new()));
+        }
+    }
+
+    if let Some(g) = req.game {
+        let mut parsed = parse_pgn_batch(&g.pgn)
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError::bad_request("invalid_pgn", "无法解析提交的棋谱着法"))?;
+        if let Some(t) = g.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parsed.title = t.to_string();
+        }
+        if let Some(r) = g
+            .red_player
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed.red_player = r.to_string();
+        }
+        if let Some(b) = g
+            .black_player
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed.black_player = b.to_string();
+        }
+        if let Some(ev) = g.event.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parsed.event = ev.to_string();
+        }
+        if let Some(d) = g
+            .game_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed.game_date = d.to_string();
+        }
+        if let Some(res) = g.result.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parsed.result = res.to_string();
+        }
+        if let Some(op) = g
+            .opening_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed.opening_tag = op.to_string();
+        } else if parsed.opening_tag.is_empty() && !default_opening.is_empty() {
+            parsed.opening_tag = default_opening.to_string();
+        }
+        if let Some(fen) = g
+            .start_fen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed.start_fen = fen.to_string();
+            if !parsed.moves_uci.is_empty() {
+                let parts: Vec<&str> = parsed.moves_uci.split_whitespace().collect();
+                parsed.fingerprint = game_fingerprint(&parsed.start_fen, &parts);
+            }
+        }
+        let mut tags = default_tags;
+        for t in clean_string_list(g.tags) {
+            if !tags.iter().any(|x| x == &t) {
+                tags.push(t);
+            }
+        }
+        let notes = g.notes.as_deref().unwrap_or("").trim().to_string();
+        parsed_items.push((parsed, tags, notes));
+    }
+
+    if parsed_items.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_pgn_import",
+            "未解析到有效 PGN 对局（请确保包含着法文本）",
+        ));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let max_order: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sort_order), 0)::integer FROM content_pack_games WHERE pack_id = $1",
+    )
+    .bind(pack_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let pack_exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM content_packs WHERE id = $1 FOR UPDATE")
+            .bind(pack_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if pack_exists.is_none() {
+        return Err(ApiError::not_found("pack_not_found", "专题谱包不存在"));
+    }
+
+    let mut imported = 0usize;
+    let mut skipped_duplicates = 0usize;
+    let mut sort_cursor = max_order + 1;
+
+    for (parsed, tags, notes) in parsed_items {
+        let affected = sqlx::query(
+            r#"
+            INSERT INTO content_pack_games (
+                pack_id, sort_order, title, red_player, black_player, event, game_date,
+                result, opening_tag, start_fen, moves_uci, pgn, fingerprint, tags, notes
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (pack_id, fingerprint) DO NOTHING
+            "#,
+        )
+        .bind(pack_id)
+        .bind(sort_cursor)
+        .bind(&parsed.title)
+        .bind(&parsed.red_player)
+        .bind(&parsed.black_player)
+        .bind(&parsed.event)
+        .bind(&parsed.game_date)
+        .bind(&parsed.result)
+        .bind(&parsed.opening_tag)
+        .bind(&parsed.start_fen)
+        .bind(&parsed.moves_uci)
+        .bind(&parsed.pgn)
+        .bind(&parsed.fingerprint)
+        .bind(json!(tags))
+        .bind(&notes)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        if affected > 0 {
+            imported += 1;
+            sort_cursor += 1;
+        } else {
+            skipped_duplicates += 1;
+        }
+    }
+
+    let updated_row = sqlx::query(
+        r#"
+        UPDATE content_packs
+        SET game_count = (SELECT COUNT(*)::integer FROM content_pack_games WHERE pack_id = $1),
+            version = CASE WHEN $2 > 0 THEN version + 1 ELSE version END,
+            updated_at = now()
+        WHERE id = $1
+        RETURNING game_count, version
+        "#,
+    )
+    .bind(pack_id)
+    .bind(imported as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let total_games: i32 = updated_row.get("game_count");
+    let pack_version: i64 = updated_row.get("version");
+    tx.commit().await?;
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_import_content_pack_games",
+        &ip,
+        json!({
+            "packId": pack_id,
+            "imported": imported,
+            "skippedDuplicates": skipped_duplicates,
+            "packVersion": pack_version
+        }),
+    )
+    .await;
+
+    Ok(Json(AdminImportPackGamesResponse {
+        imported,
+        skipped_duplicates,
+        total_games,
+        pack_version,
+    }))
+}
+
+pub async fn admin_delete_content_pack_game(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((pack_id, game_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let mut tx = state.db.begin().await?;
+    let affected = sqlx::query("DELETE FROM content_pack_games WHERE pack_id = $1 AND id = $2")
+        .bind(pack_id)
+        .bind(game_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found("game_not_found", "谱包棋谱不存在"));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE content_packs
+        SET game_count = (SELECT COUNT(*)::integer FROM content_pack_games WHERE pack_id = $1),
+            version = version + 1,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(pack_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_delete_content_pack_game",
+        &ip,
+        json!({ "packId": pack_id, "gameId": game_id }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDailyPuzzleDto {
+    pub id: Uuid,
+    pub puzzle_date: String,
+    pub title: String,
+    pub category: String,
+    pub difficulty: String,
+    pub stars: i16,
+    pub fen: String,
+    pub side_to_move: String,
+    pub solution_iccs: Vec<String>,
+    pub hint: String,
+    pub source_label: String,
+    pub status: String,
+    pub version: i64,
+    pub updated_at: i64,
+}
+
+fn row_to_admin_daily_puzzle(r: &sqlx::postgres::PgRow) -> AdminDailyPuzzleDto {
+    let d: NaiveDate = r.get("puzzle_date");
+    let updated: DateTime<Utc> = r.get("updated_at");
+    AdminDailyPuzzleDto {
+        id: r.get("id"),
+        puzzle_date: d.format("%Y-%m-%d").to_string(),
+        title: r.get("title"),
+        category: r.get("category"),
+        difficulty: r.get("difficulty"),
+        stars: r.get("stars"),
+        fen: r.get("fen"),
+        side_to_move: r.get("side_to_move"),
+        solution_iccs: parse_tags_value(r.get("solution_iccs")),
+        hint: r.get("hint"),
+        source_label: r.get("source_label"),
+        status: r.get("status"),
+        version: r.get("version"),
+        updated_at: updated.timestamp_millis(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct AdminDailyPuzzleListResponse {
+    pub puzzles: Vec<AdminDailyPuzzleDto>,
+}
+
+pub async fn admin_list_daily_puzzles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminDailyPuzzleListResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id, puzzle_date, title, category, difficulty, stars, fen, side_to_move,
+               solution_iccs, hint, source_label, status, version, updated_at
+        FROM daily_puzzles
+        ORDER BY puzzle_date DESC
+        LIMIT 100
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let puzzles = rows.iter().map(row_to_admin_daily_puzzle).collect();
+    Ok(Json(AdminDailyPuzzleListResponse { puzzles }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUpsertDailyPuzzleRequest {
+    pub puzzle_date: String,
+    pub title: String,
+    pub category: Option<String>,
+    pub difficulty: Option<String>,
+    pub stars: Option<i16>,
+    pub fen: String,
+    pub side_to_move: Option<String>,
+    pub solution_iccs: Vec<String>,
+    pub hint: Option<String>,
+    pub source_label: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AdminDailyPuzzleMutationResponse {
+    pub puzzle: AdminDailyPuzzleDto,
+}
+
+struct ValidatedPuzzleFields {
+    title: String,
+    category: String,
+    difficulty: String,
+    stars: i16,
+    fen: String,
+    side_to_move: &'static str,
+    normalized_iccs: Vec<String>,
+    hint: String,
+    source_label: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_puzzle_fields(
+    raw_title: &str,
+    raw_category: Option<&str>,
+    raw_difficulty: Option<&str>,
+    raw_stars: Option<i16>,
+    raw_fen: &str,
+    raw_side: Option<&str>,
+    raw_solution_iccs: &[String],
+    raw_hint: Option<&str>,
+    raw_source_label: Option<&str>,
+    default_source: &str,
+) -> Result<ValidatedPuzzleFields, ApiError> {
+    let title = raw_title.trim();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("invalid_title", "题目标题不能为空"));
+    }
+    let fen = raw_fen.trim();
+    if fen.is_empty() || !fen.contains('/') {
+        return Err(ApiError::bad_request("invalid_fen", "FEN 格式无效"));
+    }
+    let category = match raw_category.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => "tactics".to_string(),
+    };
+    let difficulty = match raw_difficulty.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => "进阶".to_string(),
+    };
+    let stars = raw_stars.unwrap_or(2).clamp(1, 5);
+    let side_to_move = match raw_side.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("red") | Some("w") | Some("r") => "red",
+        Some("black") | Some("b") => "black",
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "invalid_side",
+                "sideToMove 须为 red 或 black",
+            ))
+        }
+        None => match fen.split_whitespace().nth(1) {
+            Some("b") | Some("black") => "black",
+            _ => "red",
+        },
+    };
+
+    let mut normalized_iccs = Vec::with_capacity(raw_solution_iccs.len());
+    for mv in raw_solution_iccs {
+        let Some(clean) = normalize_iccs_move(mv) else {
+            return Err(ApiError::bad_request(
+                "invalid_iccs",
+                format!("无效 ICCS 着法：{mv}（示例：h2e2）"),
+            ));
+        };
+        normalized_iccs.push(clean);
+    }
+    if normalized_iccs.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_solution",
+            "至少需要填写一步正解 ICCS 着法",
+        ));
+    }
+
+    let hint = raw_hint.unwrap_or("").trim().to_string();
+    let source_label = match raw_source_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => default_source.to_string(),
+    };
+
+    Ok(ValidatedPuzzleFields {
+        title: title.to_string(),
+        category,
+        difficulty,
+        stars,
+        fen: fen.to_string(),
+        side_to_move,
+        normalized_iccs,
+        hint,
+        source_label,
+    })
+}
+
+pub async fn admin_upsert_daily_puzzle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminUpsertDailyPuzzleRequest>,
+) -> Result<Json<AdminDailyPuzzleMutationResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let puzzle_date = NaiveDate::parse_from_str(req.puzzle_date.trim(), "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("invalid_date", "puzzleDate 格式须为 YYYY-MM-DD"))?;
+    let fields = validate_puzzle_fields(
+        &req.title,
+        req.category.as_deref(),
+        req.difficulty.as_deref(),
+        req.stars,
+        &req.fen,
+        req.side_to_move.as_deref(),
+        &req.solution_iccs,
+        req.hint.as_deref(),
+        req.source_label.as_deref(),
+        "每日精武局",
+    )?;
+    let status = match req.status.as_deref().unwrap_or("published").trim() {
+        "draft" => "draft",
+        "published" => "published",
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_status",
+                "status 须为 draft 或 published",
+            ))
+        }
+    };
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO daily_puzzles (
+            puzzle_date, title, category, difficulty, stars, fen, side_to_move,
+            solution_iccs, hint, source_label, status
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        ON CONFLICT (puzzle_date) DO UPDATE
+        SET title = EXCLUDED.title,
+            category = EXCLUDED.category,
+            difficulty = EXCLUDED.difficulty,
+            stars = EXCLUDED.stars,
+            fen = EXCLUDED.fen,
+            side_to_move = EXCLUDED.side_to_move,
+            solution_iccs = EXCLUDED.solution_iccs,
+            hint = EXCLUDED.hint,
+            source_label = EXCLUDED.source_label,
+            status = EXCLUDED.status,
+            version = daily_puzzles.version + 1,
+            updated_at = now()
+        RETURNING id, puzzle_date, title, category, difficulty, stars, fen, side_to_move,
+                  solution_iccs, hint, source_label, status, version, updated_at
+        "#,
+    )
+    .bind(puzzle_date)
+    .bind(&fields.title)
+    .bind(&fields.category)
+    .bind(&fields.difficulty)
+    .bind(fields.stars)
+    .bind(&fields.fen)
+    .bind(fields.side_to_move)
+    .bind(json!(fields.normalized_iccs))
+    .bind(&fields.hint)
+    .bind(&fields.source_label)
+    .bind(status)
+    .fetch_one(&state.db)
+    .await?;
+
+    let puzzle = row_to_admin_daily_puzzle(&row);
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_upsert_daily_puzzle",
+        &ip,
+        json!({
+            "puzzleId": puzzle.id,
+            "puzzleDate": puzzle.puzzle_date,
+            "status": puzzle.status,
+            "version": puzzle.version
+        }),
+    )
+    .await;
+
+    Ok(Json(AdminDailyPuzzleMutationResponse { puzzle }))
+}
+
+pub async fn admin_delete_daily_puzzle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(puzzle_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let affected = sqlx::query("DELETE FROM daily_puzzles WHERE id = $1")
+        .bind(puzzle_id)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found(
+            "daily_puzzle_not_found",
+            "每日一局记录不存在",
+        ));
+    }
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_delete_daily_puzzle",
+        &ip,
+        json!({ "puzzleId": puzzle_id }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPuzzlePoolItemDto {
+    pub id: Uuid,
+    pub pool_order: i32,
+    pub fingerprint: String,
+    pub title: String,
+    pub category: String,
+    pub difficulty: String,
+    pub stars: i16,
+    pub fen: String,
+    pub side_to_move: String,
+    pub solution_iccs: Vec<String>,
+    pub hint: String,
+    pub source_label: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn row_to_admin_pool_puzzle(r: &sqlx::postgres::PgRow) -> AdminPuzzlePoolItemDto {
+    let created: DateTime<Utc> = r.get("created_at");
+    let updated: DateTime<Utc> = r.get("updated_at");
+    AdminPuzzlePoolItemDto {
+        id: r.get("id"),
+        pool_order: r.get("pool_order"),
+        fingerprint: r.get("fingerprint"),
+        title: r.get("title"),
+        category: r.get("category"),
+        difficulty: r.get("difficulty"),
+        stars: r.get("stars"),
+        fen: r.get("fen"),
+        side_to_move: r.get("side_to_move"),
+        solution_iccs: parse_tags_value(r.get("solution_iccs")),
+        hint: r.get("hint"),
+        source_label: r.get("source_label"),
+        enabled: r.get("enabled"),
+        created_at: created.timestamp_millis(),
+        updated_at: updated.timestamp_millis(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPuzzlePoolQuery {
+    pub enabled: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPuzzlePoolListResponse {
+    pub puzzles: Vec<AdminPuzzlePoolItemDto>,
+    pub total_count: i64,
+    pub enabled_count: i64,
+}
+
+pub async fn admin_list_puzzle_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminPuzzlePoolQuery>,
+) -> Result<Json<AdminPuzzlePoolListResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+
+    let counts = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*)::bigint AS total_count,
+            COUNT(*) FILTER (WHERE enabled = true)::bigint AS enabled_count
+        FROM puzzle_pool
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, pool_order, fingerprint, title, category, difficulty, stars, fen, side_to_move,
+               solution_iccs, hint, source_label, enabled, created_at, updated_at
+        FROM puzzle_pool
+        WHERE ($1::boolean IS NULL OR enabled = $1)
+        ORDER BY pool_order DESC, created_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(query.enabled)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(AdminPuzzlePoolListResponse {
+        puzzles: rows.iter().map(row_to_admin_pool_puzzle).collect(),
+        total_count: counts.get("total_count"),
+        enabled_count: counts.get("enabled_count"),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminImportPuzzlePoolItem {
+    pub title: String,
+    pub category: Option<String>,
+    pub difficulty: Option<String>,
+    pub stars: Option<i16>,
+    pub fen: String,
+    pub side_to_move: Option<String>,
+    pub solution_iccs: Vec<String>,
+    #[serde(alias = "hintIdea")]
+    pub hint: Option<String>,
+    #[serde(alias = "source")]
+    pub source_label: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminImportPuzzlePoolRequest {
+    pub puzzles: Vec<AdminImportPuzzlePoolItem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminImportPuzzlePoolResponse {
+    pub inserted_count: usize,
+    pub skipped_duplicates: usize,
+    pub total_received: usize,
+}
+
+pub async fn admin_import_puzzle_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminImportPuzzlePoolRequest>,
+) -> Result<Json<AdminImportPuzzlePoolResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    if req.puzzles.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_puzzles",
+            "puzzles 数组不能为空",
+        ));
+    }
+    if req.puzzles.len() > 500 {
+        return Err(ApiError::bad_request(
+            "batch_too_large",
+            "单次最多导入 500 道题库残局",
+        ));
+    }
+
+    let mut prepared = Vec::with_capacity(req.puzzles.len());
+    for (idx, item) in req.puzzles.iter().enumerate() {
+        let fields = validate_puzzle_fields(
+            &item.title,
+            item.category.as_deref(),
+            item.difficulty.as_deref(),
+            item.stars,
+            &item.fen,
+            item.side_to_move.as_deref(),
+            &item.solution_iccs,
+            item.hint.as_deref(),
+            item.source_label.as_deref(),
+            "云端精选残局",
+        )
+        .map_err(|err| {
+            let reason = err.body.detail.unwrap_or(err.body.title);
+            ApiError::bad_request(
+                err.body.code,
+                format!("第 {} 题校验失败：{}", idx + 1, reason),
+            )
+        })?;
+        let fingerprint = puzzle_fingerprint(&fields.fen, &fields.normalized_iccs);
+        let enabled = item.enabled.unwrap_or(true);
+        prepared.push((fields, fingerprint, enabled));
+    }
+
+    let total_received = prepared.len();
+    let mut inserted_count = 0usize;
+    let mut skipped_duplicates = 0usize;
+    let mut tx = state.db.begin().await?;
+
+    for (fields, fingerprint, enabled) in prepared {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO puzzle_pool (
+                fingerprint, title, category, difficulty, stars, fen, side_to_move,
+                solution_iccs, hint, source_label, enabled
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (fingerprint) DO NOTHING
+            "#,
+        )
+        .bind(fingerprint)
+        .bind(fields.title)
+        .bind(fields.category)
+        .bind(fields.difficulty)
+        .bind(fields.stars)
+        .bind(fields.fen)
+        .bind(fields.side_to_move)
+        .bind(json!(fields.normalized_iccs))
+        .bind(fields.hint)
+        .bind(fields.source_label)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?;
+
+        if res.rows_affected() > 0 {
+            inserted_count += 1;
+        } else {
+            skipped_duplicates += 1;
+        }
+    }
+
+    tx.commit().await?;
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_import_puzzle_pool",
+        &ip,
+        json!({
+            "insertedCount": inserted_count,
+            "skippedDuplicates": skipped_duplicates,
+            "totalReceived": total_received
+        }),
+    )
+    .await;
+
+    Ok(Json(AdminImportPuzzlePoolResponse {
+        inserted_count,
+        skipped_duplicates,
+        total_received,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPatchPuzzlePoolRequest {
+    pub enabled: Option<bool>,
+    pub title: Option<String>,
+    pub category: Option<String>,
+    pub difficulty: Option<String>,
+    pub stars: Option<i16>,
+    #[serde(alias = "hintIdea")]
+    pub hint: Option<String>,
+    #[serde(alias = "source")]
+    pub source_label: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AdminPuzzlePoolMutationResponse {
+    pub puzzle: AdminPuzzlePoolItemDto,
+}
+
+pub async fn admin_patch_puzzle_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(puzzle_id): Path<Uuid>,
+    Json(req): Json<AdminPatchPuzzlePoolRequest>,
+) -> Result<Json<AdminPuzzlePoolMutationResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+
+    let clean_title = match req.title.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("invalid_title", "题目标题不能为空"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let clean_category = req
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_difficulty = req
+        .difficulty
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_stars = req.stars.map(|s| s.clamp(1, 5));
+    let clean_hint = req.hint.as_deref().map(str::trim).map(str::to_string);
+    let clean_source = req
+        .source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let row = sqlx::query(
+        r#"
+        UPDATE puzzle_pool
+        SET enabled = COALESCE($2, enabled),
+            title = COALESCE($3, title),
+            category = COALESCE($4, category),
+            difficulty = COALESCE($5, difficulty),
+            stars = COALESCE($6, stars),
+            hint = COALESCE($7, hint),
+            source_label = COALESCE($8, source_label),
+            updated_at = now()
+        WHERE id = $1
+        RETURNING id, pool_order, fingerprint, title, category, difficulty, stars, fen, side_to_move,
+                  solution_iccs, hint, source_label, enabled, created_at, updated_at
+        "#,
+    )
+    .bind(puzzle_id)
+    .bind(req.enabled)
+    .bind(clean_title)
+    .bind(clean_category)
+    .bind(clean_difficulty)
+    .bind(clean_stars)
+    .bind(clean_hint)
+    .bind(clean_source)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("puzzle_pool_not_found", "轮播题库记录不存在"))?;
+
+    let puzzle = row_to_admin_pool_puzzle(&row);
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_patch_puzzle_pool",
+        &ip,
+        json!({ "puzzleId": puzzle.id, "enabled": puzzle.enabled }),
+    )
+    .await;
+
+    Ok(Json(AdminPuzzlePoolMutationResponse { puzzle }))
+}
+
+pub async fn admin_delete_puzzle_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(puzzle_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let affected = sqlx::query("DELETE FROM puzzle_pool WHERE id = $1")
+        .bind(puzzle_id)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found(
+            "puzzle_pool_not_found",
+            "轮播题库记录不存在",
+        ));
+    }
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin_delete_puzzle_pool",
+        &ip,
+        json!({ "puzzleId": puzzle_id }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
