@@ -35,7 +35,10 @@ fn dist_root(config: &Config) -> Result<&Path, ApiError> {
 }
 
 /// Rejects `..` segments and ensures the resolved path stays under `root`.
-pub(crate) fn resolve_admin_dist_path(root: &Path, request_path: &str) -> Result<PathBuf, ApiError> {
+pub(crate) fn resolve_admin_dist_path(
+    root: &Path,
+    request_path: &str,
+) -> Result<PathBuf, ApiError> {
     let root_canon = root.canonicalize().map_err(|_| admin_dist_missing())?;
 
     let rel = request_path.trim().trim_start_matches('/');
@@ -61,9 +64,9 @@ pub(crate) fn resolve_admin_dist_path(root: &Path, request_path: &str) -> Result
 
     let index = root_canon.join("index.html");
     if index.is_file() {
-        return Ok(index
+        return index
             .canonicalize()
-            .map_err(|_| ApiError::not_found("not_found", "resource not found"))?);
+            .map_err(|_| ApiError::not_found("not_found", "resource not found"));
     }
 
     Err(ApiError::not_found("not_found", "resource not found"))
