@@ -35,6 +35,23 @@ if [[ ! -d "$WS_ROOT/xiangqix/crates/xq_sync_proto" ]]; then
   exit 1
 fi
 
+ADMIN_PAGES_ROOT="$WS_ROOT/xiangqix-admin-pages"
+ADMIN_DIST_PATH=""
+if [[ -d "$ADMIN_PAGES_ROOT" ]]; then
+  if [[ ! -d "$ADMIN_PAGES_ROOT/dist" ]]; then
+    echo "==> Building xiangqix-admin-pages dist (requires Node.js locally)"
+    if command -v npm >/dev/null 2>&1; then
+      (cd "$ADMIN_PAGES_ROOT" && if [[ -f package-lock.json ]]; then npm ci; else npm install; fi && npm run build)
+    else
+      echo "error: npm not found; build xiangqix-admin-pages/dist before deploy" >&2
+      exit 1
+    fi
+  fi
+  ADMIN_DIST_PATH="xiangqix-admin-pages/dist"
+else
+  echo "warning: $ADMIN_PAGES_ROOT not found; ECS deploy will skip admin UI assets" >&2
+fi
+
 TAR_FILE="$(mktemp /tmp/xiangqix-server-src.XXXXXX.tar.gz)"
 trap 'rm -f "$TAR_FILE"' EXIT
 
@@ -55,7 +72,8 @@ COPYFILE_DISABLE=1 tar -C "$WS_ROOT" \
   xiangqix-server/migrations \
   xiangqix-server/deploy/systemd/xiangqix-server.service \
   xiangqix-server/deploy/systemd/Caddyfile \
-  xiangqix-server/deploy/systemd/backup-pg-oss.sh
+  xiangqix-server/deploy/systemd/backup-pg-oss.sh \
+  ${ADMIN_DIST_PATH:+$ADMIN_DIST_PATH}
 
 LOCAL_SHA="$(shasum -a 256 "$TAR_FILE" | awk '{print $1}')"
 echo "==> Uploading bundle ($(wc -c < "$TAR_FILE" | tr -d ' ') bytes, sha256=${LOCAL_SHA:0:12}...) to $INSTANCE_ID"
@@ -118,6 +136,12 @@ fi
 cd /opt/xiangqix/src/xiangqix-server
 CARGO_BUILD_JOBS=2 cargo build --release --locked -p xqs_api --bin xiangqix-server
 install -m 0755 target/release/xiangqix-server /usr/local/bin/xiangqix-server
+if [ -d /opt/xiangqix/src/xiangqix-admin-pages/dist ]; then
+  install -d -m 0755 -o xqs -g xqs /usr/local/share/xiangqix-admin
+  rm -rf /usr/local/share/xiangqix-admin/*
+  cp -R /opt/xiangqix/src/xiangqix-admin-pages/dist/. /usr/local/share/xiangqix-admin/
+  chown -R xqs:xqs /usr/local/share/xiangqix-admin
+fi
 systemctl daemon-reload
 systemctl enable --now xiangqix-server
 systemctl restart xiangqix-server

@@ -29,3 +29,7 @@ XQS_AUTO_MIGRATE=true XQS_ALLOW_DEV_AUTH=true cargo run -p xqs_api
 # 含 Postgres 全链路集成测试
 XQS_TEST_DATABASE_URL=postgres://xqs:xqs@localhost:5432/xqs cargo test -p xqs_api -- --include-ignored
 ```
+
+## 管理端 Web UI（`/admin`）
+
+生产与本地联调的管理控制台由同级仓库 [xiangqix-admin-pages](https://github.com/zpjio/xiangqix-admin-pages) 的 Vite 构建产物提供（`base: '/admin/'`，输出 `dist/`）。服务端通过 `XQS_ADMIN_DIST` 指向该目录（未设置时若存在 `/usr/local/share/xiangqix-admin` 则自动使用）。Docker 镜像与 `deploy/systemd/deploy-ecs.sh` 会在构建阶段打包 `dist/` 至该路径；管理 API 仍在同域 `/v1/admin/*`。

@@ -11,12 +11,8 @@
 use std::net::IpAddr;
 
 use axum::extract::{Path, Query, State};
-use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
-};
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rand::Rng;
@@ -34,7 +30,6 @@ use crate::routes::content::{normalize_iccs_move, parse_pgn_batch, puzzle_finger
 use crate::services::entitlements::load_effective_entitlement_pool;
 use crate::state::AppState;
 
-const ADMIN_UI_HTML: &str = include_str!("../admin_ui.html");
 const ADMIN_LOCKOUT_THRESHOLD: i64 = 5;
 const ADMIN_LOCKOUT_TTL_SEC: u64 = 1800;
 const REDEEM_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -71,7 +66,7 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
     "127.0.0.1".to_string()
 }
 
-fn enforce_access_mode<'a>(
+pub(crate) fn enforce_access_mode<'a>(
     headers: &HeaderMap,
     config: &'a Config,
 ) -> Result<(&'a str, String), ApiError> {
@@ -153,12 +148,21 @@ async fn record_failed_attempt(state: &AppState, ip: &str, reason: &str) -> ApiE
         &state.db,
         None,
         "admin",
-        "admin_auth_failed",
+        "admin.login_failed",
         ip,
         json!({ "reason": reason, "failCount": count }),
     )
     .await;
     if count >= ADMIN_LOCKOUT_THRESHOLD {
+        write_audit_log(
+            &state.db,
+            None,
+            "admin",
+            "admin.ip_locked",
+            ip,
+            json!({ "failCount": count, "lockoutSec": ADMIN_LOCKOUT_TTL_SEC }),
+        )
+        .await;
         ApiError::too_many_requests(
             "admin_ip_locked",
             "管理端连续验证失败 5 次，当前 IP 已锁定 30 分钟",
@@ -220,29 +224,6 @@ async fn verify_admin_request(state: &AppState, headers: &HeaderMap) -> Result<S
     Err(record_failed_attempt(state, &ip, "bad_direct_token").await)
 }
 
-/// Serves the embedded single-binary Web Admin Console (`/admin`).
-pub async fn admin_ui_page(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let _ = enforce_access_mode(&headers, &state.config)?;
-    Ok((
-        StatusCode::OK,
-        [
-            (CONTENT_TYPE, "text/html; charset=utf-8"),
-            (CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
-            (X_FRAME_OPTIONS, "DENY"),
-            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
-            ),
-        ],
-        ADMIN_UI_HTML,
-    )
-        .into_response())
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminLoginRequest {
@@ -289,7 +270,7 @@ pub async fn admin_login(
         &state.db,
         None,
         "admin",
-        "admin_login_success",
+        "admin.login_success",
         &ip,
         json!({ "ttlSec": ttl }),
     )
@@ -321,8 +302,16 @@ pub async fn admin_logout(
             let _ = state.ephemeral.del(&sess_key).await;
         }
     }
-    write_audit_log(&state.db, None, "admin", "admin_logout", &ip, json!({})).await;
+    write_audit_log(&state.db, None, "admin", "admin.logout", &ip, json!({})).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSessionBreakdown {
+    pub desktop: i64,
+    pub weapp: i64,
+    pub h5: i64,
 }
 
 #[derive(Serialize)]
@@ -333,6 +322,7 @@ pub struct AdminOverviewResponse {
     pub banned_users: i64,
     pub active_members: i64,
     pub active_sessions: i64,
+    pub session_breakdown: AdminSessionBreakdown,
     pub total_synced_games: i64,
     pub total_synced_records: i64,
     pub total_sync_storage_bytes: i64,
@@ -397,11 +387,25 @@ pub async fn get_overview(
     .fetch_one(&state.db)
     .await?;
 
+    let session_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) FILTER (WHERE platform IN ('desktop-mac', 'desktop-win', 'desktop-linux'))::bigint AS desktop,
+            COUNT(*) FILTER (WHERE platform = 'weapp')::bigint AS weapp,
+            COUNT(*) FILTER (WHERE platform IN ('h5', 'ios', 'android'))::bigint AS h5
+        FROM sessions
+        WHERE revoked_at IS NULL AND expires_at > $1
+        "#,
+    )
+    .bind(now)
+    .fetch_one(&state.db)
+    .await?;
+
     let code_row = sqlx::query(
         r#"
         SELECT
-            COUNT(*)::bigint AS total_codes,
-            COUNT(*) FILTER (WHERE used_count > 0)::bigint AS used_codes
+            COALESCE(SUM(max_uses), 0)::bigint AS total_codes,
+            COALESCE(SUM(used_count), 0)::bigint AS used_codes
         FROM redeem_codes
         "#,
     )
@@ -432,6 +436,11 @@ pub async fn get_overview(
         banned_users: user_row.get("banned_users"),
         active_members,
         active_sessions,
+        session_breakdown: AdminSessionBreakdown {
+            desktop: session_row.get("desktop"),
+            weapp: session_row.get("weapp"),
+            h5: session_row.get("h5"),
+        },
         total_synced_games: sync_row.get("games_cnt"),
         total_synced_records: sync_row.get("records_cnt"),
         total_sync_storage_bytes: sync_row.get("total_bytes"),
@@ -887,11 +896,16 @@ pub async fn patch_user(
     }
 
     tx.commit().await?;
+    let audit_action = match req.status.as_deref() {
+        Some("banned") => "user.banned",
+        Some("active") => "user.unbanned",
+        _ => "user.profile_updated",
+    };
     write_audit_log(
         &state.db,
         Some(user_id),
         "admin",
-        "admin_patch_user",
+        audit_action,
         &ip,
         json!({ "status": req.status, "nickname": req.nickname }),
     )
@@ -983,7 +997,7 @@ pub async fn grant_user_entitlement(
         &state.db,
         Some(user_id),
         "admin",
-        "admin_grant_entitlement",
+        "entitlement.granted",
         &ip,
         json!({
             "entitlementId": ent_id,
@@ -1030,7 +1044,7 @@ pub async fn revoke_user_entitlement(
         &state.db,
         Some(user_id),
         "admin",
-        "admin_revoke_entitlement",
+        "entitlement.revoked",
         &ip,
         json!({ "entitlementId": entitlement_id }),
     )
@@ -1063,7 +1077,7 @@ pub async fn revoke_user_session(
         &state.db,
         Some(user_id),
         "admin",
-        "admin_revoke_session",
+        "session.kicked",
         &ip,
         json!({ "sessionId": session_id }),
     )
@@ -1294,7 +1308,7 @@ pub async fn generate_redeem_codes(
         &state.db,
         None,
         "admin",
-        "admin_generate_redeem_codes",
+        "redeem_codes.generated",
         &ip,
         json!({
             "batch": batch,
@@ -1566,9 +1580,9 @@ pub async fn delete_sync_record(
         Some(user_id),
         "admin",
         if hard {
-            "admin_hard_delete_sync_record"
+            "sync.hard_deleted"
         } else {
-            "admin_soft_delete_sync_record"
+            "sync.soft_deleted"
         },
         &ip,
         json!({ "entityType": entity_type, "entityId": entity_id, "hard": hard }),
@@ -1741,7 +1755,7 @@ pub struct AdminContentPackDto {
     pub version: i64,
     pub status: String,
     pub tags: Vec<String>,
-    pub game_count: i32,
+    pub games_count: i32,
     pub created_at: i64,
     pub updated_at: i64,
     pub published_at: Option<i64>,
@@ -1762,7 +1776,7 @@ fn row_to_admin_pack(r: &sqlx::postgres::PgRow) -> AdminContentPackDto {
         version: r.get("version"),
         status: r.get("status"),
         tags: parse_tags_value(r.get("tags")),
-        game_count: r.get("game_count"),
+        games_count: r.get("game_count"),
         created_at: created.timestamp_millis(),
         updated_at: updated.timestamp_millis(),
         published_at: published.map(|d| d.timestamp_millis()),
@@ -1864,7 +1878,7 @@ pub async fn admin_create_content_pack(
         &state.db,
         None,
         "admin",
-        "admin_create_content_pack",
+        "content.pack_created",
         &ip,
         json!({ "packId": pack.id, "slug": pack.slug, "status": pack.status, "tier": pack.tier }),
     )
@@ -1984,7 +1998,7 @@ pub async fn admin_patch_content_pack(
         &state.db,
         None,
         "admin",
-        "admin_patch_content_pack",
+        "content.pack_status_updated",
         &ip,
         json!({ "packId": pack.id, "slug": pack.slug, "status": pack.status, "version": pack.version }),
     )
@@ -2011,7 +2025,7 @@ pub async fn admin_delete_content_pack(
         &state.db,
         None,
         "admin",
-        "admin_delete_content_pack",
+        "content.pack_deleted",
         &ip,
         json!({ "packId": pack_id }),
     )
@@ -2023,6 +2037,7 @@ pub async fn admin_delete_content_pack(
 #[serde(rename_all = "camelCase")]
 pub struct AdminPackGameRowDto {
     pub id: Uuid,
+    pub pack_id: Uuid,
     pub sort_order: i32,
     pub title: String,
     pub red_player: String,
@@ -2030,10 +2045,12 @@ pub struct AdminPackGameRowDto {
     pub event: String,
     pub game_date: String,
     pub result: String,
-    pub opening_tag: String,
+    #[serde(rename = "opening")]
+    pub opening: String,
     pub start_fen: String,
     pub moves_uci: String,
-    pub pgn: String,
+    #[serde(rename = "pgnText")]
+    pub pgn_text: String,
     pub fingerprint: String,
     pub tags: Vec<String>,
     pub notes: String,
@@ -2070,6 +2087,7 @@ pub async fn admin_list_content_pack_games(
             let created: DateTime<Utc> = r.get("created_at");
             AdminPackGameRowDto {
                 id: r.get("id"),
+                pack_id,
                 sort_order: r.get("sort_order"),
                 title: r.get("title"),
                 red_player: r.get("red_player"),
@@ -2077,10 +2095,10 @@ pub async fn admin_list_content_pack_games(
                 event: r.get("event"),
                 game_date: r.get("game_date"),
                 result: r.get("result"),
-                opening_tag: r.get("opening_tag"),
+                opening: r.get("opening_tag"),
                 start_fen: r.get("start_fen"),
                 moves_uci: r.get("moves_uci"),
-                pgn: r.get("pgn"),
+                pgn_text: r.get("pgn"),
                 fingerprint: r.get("fingerprint"),
                 tags: parse_tags_value(r.get("tags")),
                 notes: r.get("notes"),
@@ -2120,9 +2138,9 @@ pub struct AdminImportPackGamesRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminImportPackGamesResponse {
-    pub imported: usize,
-    pub skipped_duplicates: usize,
-    pub total_games: i32,
+    pub imported_count: usize,
+    pub skipped_duplicate_count: usize,
+    pub total_games_count: i32,
     pub pack_version: i64,
 }
 
@@ -2312,7 +2330,7 @@ pub async fn admin_import_content_pack_games(
         &state.db,
         None,
         "admin",
-        "admin_import_content_pack_games",
+        "content.pack_games_imported",
         &ip,
         json!({
             "packId": pack_id,
@@ -2324,9 +2342,9 @@ pub async fn admin_import_content_pack_games(
     .await;
 
     Ok(Json(AdminImportPackGamesResponse {
-        imported,
-        skipped_duplicates,
-        total_games,
+        imported_count: imported,
+        skipped_duplicate_count: skipped_duplicates,
+        total_games_count: total_games,
         pack_version,
     }))
 }
@@ -2366,7 +2384,7 @@ pub async fn admin_delete_content_pack_game(
         &state.db,
         None,
         "admin",
-        "admin_delete_content_pack_game",
+        "content.pack_game_deleted",
         &ip,
         json!({ "packId": pack_id, "gameId": game_id }),
     )
@@ -2628,7 +2646,7 @@ pub async fn admin_upsert_daily_puzzle(
         &state.db,
         None,
         "admin",
-        "admin_upsert_daily_puzzle",
+        "content.daily_puzzle_upserted",
         &ip,
         json!({
             "puzzleId": puzzle.id,
@@ -2663,7 +2681,7 @@ pub async fn admin_delete_daily_puzzle(
         &state.db,
         None,
         "admin",
-        "admin_delete_daily_puzzle",
+        "content.daily_puzzle_deleted",
         &ip,
         json!({ "puzzleId": puzzle_id }),
     )
@@ -2795,9 +2813,11 @@ pub struct AdminImportPuzzlePoolRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminImportPuzzlePoolResponse {
-    pub inserted_count: usize,
-    pub skipped_duplicates: usize,
-    pub total_received: usize,
+    pub imported_count: usize,
+    pub skipped_duplicate_count: usize,
+    pub invalid_count: usize,
+    pub enabled_pool_count: i64,
+    pub total_pool_count: i64,
 }
 
 pub async fn admin_import_puzzle_pool(
@@ -2884,24 +2904,37 @@ pub async fn admin_import_puzzle_pool(
 
     tx.commit().await?;
 
+    let pool_counts = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*)::bigint AS total_pool_count,
+            COUNT(*) FILTER (WHERE enabled = true)::bigint AS enabled_pool_count
+        FROM puzzle_pool
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await?;
+
     write_audit_log(
         &state.db,
         None,
         "admin",
-        "admin_import_puzzle_pool",
+        "content.puzzle_pool_imported",
         &ip,
         json!({
-            "insertedCount": inserted_count,
-            "skippedDuplicates": skipped_duplicates,
+            "importedCount": inserted_count,
+            "skippedDuplicateCount": skipped_duplicates,
             "totalReceived": total_received
         }),
     )
     .await;
 
     Ok(Json(AdminImportPuzzlePoolResponse {
-        inserted_count,
-        skipped_duplicates,
-        total_received,
+        imported_count: inserted_count,
+        skipped_duplicate_count: skipped_duplicates,
+        invalid_count: 0,
+        enabled_pool_count: pool_counts.get("enabled_pool_count"),
+        total_pool_count: pool_counts.get("total_pool_count"),
     }))
 }
 
@@ -2996,7 +3029,7 @@ pub async fn admin_patch_puzzle_pool(
         &state.db,
         None,
         "admin",
-        "admin_patch_puzzle_pool",
+        "content.puzzle_pool_toggled",
         &ip,
         json!({ "puzzleId": puzzle.id, "enabled": puzzle.enabled }),
     )
@@ -3026,7 +3059,7 @@ pub async fn admin_delete_puzzle_pool(
         &state.db,
         None,
         "admin",
-        "admin_delete_puzzle_pool",
+        "content.puzzle_pool_deleted",
         &ip,
         json!({ "puzzleId": puzzle_id }),
     )

@@ -1,5 +1,12 @@
-# Build context must be the parent workspace directory containing both
-# `xiangqix-server/` and `xiangqix/` (e.g. via deploy/prod/build-image.sh).
+# Build context must be the parent workspace directory containing
+# `xiangqix-server/`, `xiangqix/`, and `xiangqix-admin-pages/` (e.g. via deploy/prod/build-image.sh).
+
+FROM node:22-bookworm AS admin_builder
+WORKDIR /src/xiangqix-admin-pages
+COPY xiangqix-admin-pages/package.json xiangqix-admin-pages/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY xiangqix-admin-pages/ ./
+RUN npm run build
 
 FROM rust:1-bookworm AS builder
 WORKDIR /src
@@ -23,6 +30,9 @@ RUN apt-get update \
     && useradd --system --uid 10001 --no-create-home xqs
 
 COPY --from=builder /src/xiangqix-server/target/release/xiangqix-server /usr/local/bin/xiangqix-server
+COPY --from=admin_builder /src/xiangqix-admin-pages/dist /usr/local/share/xiangqix-admin
+
+ENV XQS_ADMIN_DIST=/usr/local/share/xiangqix-admin
 
 USER xqs
 EXPOSE 8080

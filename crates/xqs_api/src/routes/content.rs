@@ -6,7 +6,7 @@ use axum::Json;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use xq_sync_proto::game_fingerprint;
 
@@ -550,8 +550,16 @@ pub struct DailyPuzzleDto {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DailyPuzzleResponse {
     pub puzzle: DailyPuzzleDto,
+    pub date: String,
+    pub hit_source: String,
+    pub day_index: i64,
+    pub pool_slot_index: Option<i64>,
+    pub enabled_pool_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithm_seed: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -580,6 +588,12 @@ fn row_to_daily_puzzle_dto(r: &sqlx::postgres::PgRow) -> DailyPuzzleDto {
     }
 }
 
+async fn enabled_puzzle_pool_size(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*)::bigint FROM puzzle_pool WHERE enabled = true")
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn get_daily_puzzle(
     State(state): State<AppState>,
     Query(query): Query<DailyPuzzleQuery>,
@@ -595,6 +609,10 @@ pub async fn get_daily_puzzle(
         None => today_utc8_date(),
     };
 
+    let epoch = NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid constant epoch date");
+    let day_index = (target_date - epoch).num_days();
+    let date_str = target_date.format("%Y-%m-%d").to_string();
+
     if let Some(row) = sqlx::query(
         r#"
         SELECT id, puzzle_date, title, category, difficulty, stars, fen, side_to_move,
@@ -607,13 +625,17 @@ pub async fn get_daily_puzzle(
     .fetch_optional(&state.db)
     .await?
     {
+        let enabled_pool_size = enabled_puzzle_pool_size(&state.db).await.unwrap_or(0);
         return Ok(Json(DailyPuzzleResponse {
             puzzle: row_to_daily_puzzle_dto(&row),
+            date: date_str,
+            hit_source: "override".to_string(),
+            day_index,
+            pool_slot_index: None,
+            enabled_pool_size,
+            algorithm_seed: None,
         }));
     }
-
-    let epoch = NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid constant epoch date");
-    let day_index = (target_date - epoch).num_days();
 
     let pool_row = sqlx::query(
         r#"
@@ -625,7 +647,7 @@ pub async fn get_daily_puzzle(
             FROM puzzle_pool
             WHERE enabled = true
         )
-        SELECT id, $1::date AS puzzle_date, title, category, difficulty, stars, fen, side_to_move,
+        SELECT id, idx, total_count, $1::date AS puzzle_date, title, category, difficulty, stars, fen, side_to_move,
                solution_iccs, hint, source_label, 1::bigint AS version, updated_at
         FROM pool
         WHERE idx = (($2::bigint % NULLIF(total_count, 0)) + total_count) % NULLIF(total_count, 0)
@@ -643,8 +665,18 @@ pub async fn get_daily_puzzle(
         )
     })?;
 
+    let pool_id: Uuid = pool_row.get("id");
+    let slot_index: i64 = pool_row.get("idx");
+    let enabled_pool_size: i64 = pool_row.get("total_count");
+
     Ok(Json(DailyPuzzleResponse {
         puzzle: row_to_daily_puzzle_dto(&pool_row),
+        date: date_str,
+        hit_source: "pool_rotation".to_string(),
+        day_index,
+        pool_slot_index: Some(slot_index),
+        enabled_pool_size,
+        algorithm_seed: Some(format!("{pool_id}:xqpool1")),
     }))
 }
 

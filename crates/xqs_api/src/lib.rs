@@ -156,8 +156,12 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/content/daily-puzzles",
             get(routes::content::list_daily_puzzles),
         )
-        .route("/admin", get(routes::admin::admin_ui_page))
-        .route("/admin/", get(routes::admin::admin_ui_page))
+        .route("/admin", get(routes::admin_static::admin_ui_index))
+        .route("/admin/", get(routes::admin_static::admin_ui_index))
+        .route(
+            "/admin/{*path}",
+            get(routes::admin_static::admin_ui_static),
+        )
         .route("/v1/admin/login", post(routes::admin::admin_login))
         .route("/v1/admin/logout", post(routes::admin::admin_logout))
         .route("/v1/admin/overview", get(routes::admin::get_overview))
