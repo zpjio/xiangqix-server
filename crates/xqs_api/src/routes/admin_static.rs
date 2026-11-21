@@ -34,6 +34,32 @@ fn dist_root(config: &Config) -> Result<&Path, ApiError> {
     Ok(root)
 }
 
+fn not_found() -> ApiError {
+    ApiError::not_found("not_found", "resource not found")
+}
+
+/// Real files (hashed assets, icons) must 404 when missing. Extension-less
+/// routes fall back to `index.html` so the SPA can handle them.
+fn looks_like_file_request(rel: &str) -> bool {
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    rel.starts_with("assets/")
+        || rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|segment| segment.contains('.'))
+}
+
+fn canonicalize_inside(root_canon: &Path, candidate: &Path) -> Result<PathBuf, ApiError> {
+    let canon = candidate.canonicalize().map_err(|_| not_found())?;
+    if !canon.starts_with(root_canon) {
+        return Err(not_found());
+    }
+    Ok(canon)
+}
+
 /// Rejects `..` segments and ensures the resolved path stays under `root`.
 pub(crate) fn resolve_admin_dist_path(
     root: &Path,
@@ -43,7 +69,7 @@ pub(crate) fn resolve_admin_dist_path(
 
     let rel = request_path.trim().trim_start_matches('/');
     if rel.contains('\0') || rel.split('/').any(|p| p == "..") {
-        return Err(ApiError::not_found("not_found", "resource not found"));
+        return Err(not_found());
     }
 
     let candidate = if rel.is_empty() {
@@ -53,23 +79,19 @@ pub(crate) fn resolve_admin_dist_path(
     };
 
     if candidate.is_file() {
-        let canon = candidate
-            .canonicalize()
-            .map_err(|_| ApiError::not_found("not_found", "resource not found"))?;
-        if !canon.starts_with(&root_canon) {
-            return Err(ApiError::not_found("not_found", "resource not found"));
-        }
-        return Ok(canon);
+        return canonicalize_inside(&root_canon, &candidate);
+    }
+
+    if looks_like_file_request(rel) {
+        return Err(not_found());
     }
 
     let index = root_canon.join("index.html");
     if index.is_file() {
-        return index
-            .canonicalize()
-            .map_err(|_| ApiError::not_found("not_found", "resource not found"));
+        return canonicalize_inside(&root_canon, &index);
     }
 
-    Err(ApiError::not_found("not_found", "resource not found"))
+    Err(not_found())
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -182,5 +204,28 @@ mod tests {
         std::fs::write(root.join("index.html"), "<!doctype html>").unwrap();
         let p = resolve_admin_dist_path(root, "assets/app.js").unwrap();
         assert!(p.ends_with("assets/app.js"));
+    }
+
+    #[test]
+    fn resolve_missing_asset_does_not_fall_back_to_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("index.html"), "<!doctype html>").unwrap();
+        let err = resolve_admin_dist_path(root, "assets/missing.js").unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn resolve_rejects_index_symlink_outside_dist() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::os::unix::fs::symlink(&secret, root.join("index.html")).unwrap();
+
+        let err = resolve_admin_dist_path(root, "users/list").unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 }

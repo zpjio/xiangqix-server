@@ -665,7 +665,6 @@ pub async fn get_daily_puzzle(
         )
     })?;
 
-    let pool_id: Uuid = pool_row.get("id");
     let slot_index: i64 = pool_row.get("idx");
     let enabled_pool_size: i64 = pool_row.get("total_count");
 
@@ -676,7 +675,7 @@ pub async fn get_daily_puzzle(
         day_index,
         pool_slot_index: Some(slot_index),
         enabled_pool_size,
-        algorithm_seed: Some(format!("{pool_id}:xqpool1")),
+        algorithm_seed: Some("xqpool1".to_string()),
     }))
 }
 

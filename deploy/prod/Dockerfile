@@ -3,8 +3,8 @@
 
 FROM node:22-bookworm AS admin_builder
 WORKDIR /src/xiangqix-admin-pages
-COPY xiangqix-admin-pages/package.json xiangqix-admin-pages/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY xiangqix-admin-pages/package.json xiangqix-admin-pages/package-lock.json xiangqix-admin-pages/.npmrc ./
+RUN npm ci
 COPY xiangqix-admin-pages/ ./
 RUN npm run build
 
