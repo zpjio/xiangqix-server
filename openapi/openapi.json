@@ -1543,7 +1543,7 @@
                 }
               }
             },
-            "description": "Cooldown or daily rate limit exceeded"
+            "description": "Cooldown, per-email, per-IP, or global hourly rate limit exceeded"
           },
           "503": {
             "content": {
@@ -1614,6 +1614,16 @@
               }
             },
             "description": "Device limit exceeded"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Too many failed verification attempts from this IP"
           }
         },
         "tags": [

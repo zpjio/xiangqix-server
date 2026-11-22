@@ -29,6 +29,8 @@ const QR_POLL_WAIT_SEC: u64 = 25;
 const EMAIL_OTP_TTL_SEC: u64 = 600;
 const EMAIL_COOLDOWN_SEC: u64 = 60;
 const EMAIL_MAX_ATTEMPTS: u32 = 5;
+const EMAIL_VERIFY_FAIL_LIMIT: i64 = 30;
+const EMAIL_VERIFY_FAIL_TTL_SEC: u64 = 3600;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct QrTicketRecord {
@@ -83,6 +85,63 @@ fn normalize_email(raw: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(email)
+}
+
+/// Rate-limit bucket for OTP cooldown and the per-address daily cap.
+///
+/// The local part drops everything from the first `+`. `gmail.com` and
+/// `googlemail.com` also drop dots. The digest is not the account identity:
+/// `find_or_create_email_user` still keys on the full normalized address.
+fn email_rate_bucket(normalized_email: &str) -> String {
+    let (local, domain) = normalized_email
+        .split_once('@')
+        .unwrap_or((normalized_email, ""));
+    let local = match local.split_once('+') {
+        Some((head, _)) => head,
+        None => local,
+    };
+    let canonical = if domain == "gmail.com" || domain == "googlemail.com" {
+        format!("{}@{domain}", local.replace('.', ""))
+    } else {
+        format!("{local}@{domain}")
+    };
+    sha256_hex(&canonical)
+}
+
+fn verify_ip_key(client_ip: &str) -> String {
+    format!("rl:email:verify:ip:{}", sha256_hex(client_ip))
+}
+
+fn otp_verify_rate_limited() -> ApiError {
+    ApiError::too_many_requests(
+        "otp_verify_rate_limited",
+        "too many failed verification attempts from this IP address",
+    )
+}
+
+async fn verify_failures_blocked(state: &AppState, client_ip: &str) -> Result<bool, ApiError> {
+    let raw = state
+        .ephemeral
+        .get(&verify_ip_key(client_ip))
+        .await
+        .map_err(ApiError::internal)?;
+    let count = raw.and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+    Ok(count >= EMAIL_VERIFY_FAIL_LIMIT)
+}
+
+/// Counts a failed verify. Once the window is already past the cap, return 429
+/// instead of the underlying OTP error so further probes are not distinguished.
+async fn record_verify_failure(state: &AppState, client_ip: &str) -> Result<(), ApiError> {
+    let count = state
+        .ephemeral
+        .incr_with_ttl(&verify_ip_key(client_ip), EMAIL_VERIFY_FAIL_TTL_SEC)
+        .await
+        .map_err(ApiError::internal)?;
+    if count > EMAIL_VERIFY_FAIL_LIMIT {
+        Err(otp_verify_rate_limited())
+    } else {
+        Ok(())
+    }
 }
 
 fn default_nickname_for_seed(seed: &str) -> String {
@@ -780,23 +839,24 @@ pub async fn email_send(
     }
 
     let email = normalize_email(raw_email)?;
+    // Stored OTP and account identity stay on the full address, not the alias bucket.
     let email_hash = sha256_hex(&email);
+    let rate_bucket = email_rate_bucket(&email);
 
-    let cd_key = format!("rl:email:cd:{email_hash}");
-    if state
+    let cd_key = format!("rl:email:cd:{rate_bucket}");
+    let acquired = state
         .ephemeral
-        .get(&cd_key)
+        .set_nx_ex(&cd_key, "1", EMAIL_COOLDOWN_SEC)
         .await
-        .map_err(ApiError::internal)?
-        .is_some()
-    {
+        .map_err(ApiError::internal)?;
+    if !acquired {
         return Err(ApiError::too_many_requests(
             "otp_cooldown",
             "please wait 60 seconds before requesting another verification code",
         ));
     }
 
-    let day_email_key = format!("rl:email:day:{email_hash}");
+    let day_email_key = format!("rl:email:day:{rate_bucket}");
     let email_count = state
         .ephemeral
         .incr_with_ttl(&day_email_key, 86_400)
@@ -822,6 +882,20 @@ pub async fn email_send(
         ));
     }
 
+    let global_count = state
+        .ephemeral
+        .incr_with_ttl("rl:email:global:hour", 3600)
+        .await
+        .map_err(ApiError::internal)?;
+    let global_cap =
+        i64::try_from(state.config.email_otp_global_hourly_cap.max(1)).unwrap_or(i64::MAX);
+    if global_count > global_cap {
+        return Err(ApiError::too_many_requests(
+            "otp_global_rate_limited",
+            "hourly verification code limit reached",
+        ));
+    }
+
     let code_num: u32 = OsRng.gen_range(0..1_000_000);
     let code = format!("{code_num:06}");
     let otp_record = StoredEmailOtp {
@@ -831,6 +905,7 @@ pub async fn email_send(
     let serialized = serde_json::to_string(&otp_record)
         .map_err(|e| ApiError::internal(format!("serialize OTP: {e}")))?;
 
+    // Leave the cooldown in place when SMTP fails so a down provider cannot be retried in a storm.
     state.email.send_otp(&email, &code).await?;
 
     state
@@ -840,11 +915,6 @@ pub async fn email_send(
             &serialized,
             EMAIL_OTP_TTL_SEC,
         )
-        .await
-        .map_err(ApiError::internal)?;
-    state
-        .ephemeral
-        .set_ex(&cd_key, "1", EMAIL_COOLDOWN_SEC)
         .await
         .map_err(ApiError::internal)?;
 
@@ -858,6 +928,7 @@ pub async fn email_send(
 pub async fn email_verify(
     state: &AppState,
     req: EmailVerifyRequest,
+    client_ip: &str,
 ) -> Result<AuthResponse, ApiError> {
     if !state.config.features.email_login_enabled {
         return Err(ApiError::service_unavailable(
@@ -868,19 +939,24 @@ pub async fn email_verify(
 
     let email = normalize_email(&req.email)?;
     let device_id = sanitize_device_id(&req.device_id)?;
+    if verify_failures_blocked(state, client_ip).await? {
+        return Err(otp_verify_rate_limited());
+    }
+
     let otp_key = format!("otp:email:{}", sha256_hex(&email));
 
-    let raw = state
+    let Some(raw) = state
         .ephemeral
         .get(&otp_key)
         .await
         .map_err(ApiError::internal)?
-        .ok_or_else(|| {
-            ApiError::unauthorized(
-                "otp_expired_or_missing",
-                "verification code missing or expired",
-            )
-        })?;
+    else {
+        record_verify_failure(state, client_ip).await?;
+        return Err(ApiError::unauthorized(
+            "otp_expired_or_missing",
+            "verification code missing or expired",
+        ));
+    };
 
     let mut otp: StoredEmailOtp = serde_json::from_str(&raw)
         .map_err(|e| ApiError::internal(format!("parse OTP state: {e}")))?;
@@ -892,6 +968,7 @@ pub async fn email_verify(
         } else if let Ok(updated) = serde_json::to_string(&otp) {
             let _ = state.ephemeral.set_ex(&otp_key, &updated, 300).await;
         }
+        record_verify_failure(state, client_ip).await?;
         return Err(ApiError::unauthorized(
             "otp_invalid",
             "verification code is incorrect",
@@ -1210,4 +1287,57 @@ pub async fn revoke_device(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::email_rate_bucket;
+    use crate::jwt::sha256_hex;
+
+    #[test]
+    fn email_rate_bucket_collapses_plus_aliases_and_gmail_dots() {
+        // Plus-tags share. Gmail dots share. `a+1@gmail.com` is inbox "a";
+        // `a.b@gmail.com` / `ab@gmail.com` are inbox "ab", a different mailbox.
+        assert_eq!(
+            email_rate_bucket("a+1@gmail.com"),
+            email_rate_bucket("a+2@gmail.com")
+        );
+        assert_eq!(
+            email_rate_bucket("a+1@gmail.com"),
+            sha256_hex("a@gmail.com")
+        );
+        assert_eq!(
+            email_rate_bucket("a.b@gmail.com"),
+            email_rate_bucket("ab@gmail.com")
+        );
+        assert_eq!(
+            email_rate_bucket("ab@gmail.com"),
+            sha256_hex("ab@gmail.com")
+        );
+        assert_ne!(
+            email_rate_bucket("a+1@gmail.com"),
+            email_rate_bucket("ab@gmail.com")
+        );
+        assert_eq!(
+            email_rate_bucket("a.b+tag@googlemail.com"),
+            sha256_hex("ab@googlemail.com")
+        );
+
+        assert_eq!(
+            email_rate_bucket("a+1@example.com"),
+            email_rate_bucket("a@example.com")
+        );
+        assert_eq!(
+            email_rate_bucket("a+1@example.com"),
+            sha256_hex("a@example.com")
+        );
+        assert_ne!(
+            email_rate_bucket("a+1@example.com"),
+            email_rate_bucket("a.b@example.com")
+        );
+        assert_eq!(
+            email_rate_bucket("a.b@example.com"),
+            sha256_hex("a.b@example.com")
+        );
+    }
 }
