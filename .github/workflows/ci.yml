@@ -1,0 +1,34 @@
+name: ci
+# Note: `crates/xqs_api` and `crates/xqs_domain` consume sibling repo `../xiangqix/crates/xq_sync_proto`.
+# `xq_sync_proto` inherits workspace metadata from `xiangqix/Cargo.toml`, so `zpjio/xiangqix` is checked out in full (shallow).
+
+on:
+  push:
+    branches: [main, "cursor/**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: xiangqix-server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: xiangqix-server
+      - uses: actions/checkout@v4
+        with:
+          repository: zpjio/xiangqix
+          path: xiangqix
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: run server checks
+        run: ./scripts/check.sh
