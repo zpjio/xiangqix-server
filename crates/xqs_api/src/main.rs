@@ -35,10 +35,15 @@ async fn main() {
         .expect("bind TCP listener");
     tracing::info!(%addr, "xiangqix-server listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("serve HTTP server");
+    // Attach the TCP peer as ConnectInfo. OTP limits use it only when
+    // XQS_TRUST_PROXY is false; oneshot tests omit the extension and still succeed.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("serve HTTP server");
 }
 
 fn init_tracing(json: bool) {

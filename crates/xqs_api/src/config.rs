@@ -32,6 +32,12 @@ pub struct Config {
     pub admin_session_ttl_sec: u64,
     /// Directory containing the built Vite admin SPA (`index.html` + `assets/`).
     pub admin_dist: Option<PathBuf>,
+    /// When true, OTP rate limits use the rightmost valid `X-Forwarded-For` hop,
+    /// otherwise a valid `X-Real-IP`. Enable only behind Caddy. A process exposed
+    /// directly to the internet must leave this false.
+    pub trust_proxy: bool,
+    /// Cross-address ceiling for email OTP sends per rolling hour. Minimum 1.
+    pub email_otp_global_hourly_cap: u64,
     pub features: MetaFeatureFlags,
     pub min_client_versions: MetaMinClientVersions,
 }
@@ -64,6 +70,8 @@ impl Default for Config {
             admin_access_mode: "public".to_string(),
             admin_session_ttl_sec: 7200,
             admin_dist: None,
+            trust_proxy: false,
+            email_otp_global_hourly_cap: 300,
             features: MetaFeatureFlags {
                 sync_enabled: true,
                 ..MetaFeatureFlags::default()
@@ -119,6 +127,10 @@ impl Config {
             cfg.refresh_ttl_days = v.max(1);
         }
         cfg.allow_dev_auth = env_bool("XQS_ALLOW_DEV_AUTH", false);
+        cfg.trust_proxy = env_bool("XQS_TRUST_PROXY", false);
+        if let Some(v) = env_u64("XQS_EMAIL_OTP_HOURLY_CAP") {
+            cfg.email_otp_global_hourly_cap = v.max(1);
+        }
 
         cfg.wx_appid = env_non_empty("WX_APPID");
         cfg.wx_secret = env_non_empty("WX_SECRET");

@@ -12,6 +12,8 @@ use tokio::sync::RwLock;
 pub trait EphemeralStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<String>, String>;
     async fn set_ex(&self, key: &str, value: &str, ttl_sec: u64) -> Result<(), String>;
+    /// `SET key value NX EX ttl`. Returns whether this caller created the key.
+    async fn set_nx_ex(&self, key: &str, value: &str, ttl_sec: u64) -> Result<bool, String>;
     async fn del(&self, key: &str) -> Result<(), String>;
     async fn incr_with_ttl(&self, key: &str, ttl_sec: u64) -> Result<i64, String>;
     async fn ping(&self) -> Result<(), String>;
@@ -56,6 +58,19 @@ impl EphemeralStore for MemoryStore {
             .await
             .insert(key.to_string(), (value.to_string(), exp));
         Ok(())
+    }
+
+    async fn set_nx_ex(&self, key: &str, value: &str, ttl_sec: u64) -> Result<bool, String> {
+        let now = Instant::now();
+        let mut guard = self.inner.write().await;
+        if let Some((_, exp)) = guard.get(key) {
+            if *exp > now {
+                return Ok(false);
+            }
+        }
+        let exp = now + Duration::from_secs(ttl_sec.max(1));
+        guard.insert(key.to_string(), (value.to_string(), exp));
+        Ok(true)
     }
 
     async fn del(&self, key: &str) -> Result<(), String> {
@@ -119,6 +134,26 @@ impl EphemeralStore for RedisStore {
         conn.set_ex::<_, _, ()>(key, value, ttl_sec.max(1))
             .await
             .map_err(|e| format!("redis set_ex: {e}"))
+    }
+
+    async fn set_nx_ex(&self, key: &str, value: &str, ttl_sec: u64) -> Result<bool, String> {
+        let mut conn = self
+            .client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|e| format!("redis connect: {e}"))?;
+        let ttl = i64::try_from(ttl_sec.max(1)).unwrap_or(1);
+        // SET returns "OK" when the key is created and nil when NX loses the race.
+        let reply: Option<String> = redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| format!("redis set_nx_ex: {e}"))?;
+        Ok(reply.is_some())
     }
 
     async fn del(&self, key: &str) -> Result<(), String> {
@@ -195,5 +230,17 @@ mod tests {
         assert_eq!(store.incr_with_ttl("rl", 60).await.unwrap(), 1);
         assert_eq!(store.incr_with_ttl("rl", 60).await.unwrap(), 2);
         assert!(store.ping().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn memory_store_set_nx_ex_is_exclusive() {
+        let store = MemoryStore::new();
+        assert!(store.set_nx_ex("cd", "1", 60).await.unwrap());
+        assert!(!store.set_nx_ex("cd", "2", 60).await.unwrap());
+        assert_eq!(store.get("cd").await.unwrap().as_deref(), Some("1"));
+
+        // A zero TTL is clamped to at least one second, so the second claim still loses.
+        assert!(store.set_nx_ex("min", "1", 0).await.unwrap());
+        assert!(!store.set_nx_ex("min", "other", 0).await.unwrap());
     }
 }

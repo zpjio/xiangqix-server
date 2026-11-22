@@ -1,6 +1,10 @@
 //! Authentication routes: WeChat Mini Program, QR Mini Program login, Email OTP, token refresh, and logout.
 
-use axum::extract::{Path, Query, State};
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
@@ -140,16 +144,17 @@ pub async fn confirm_qr_ticket(
     responses(
         (status = 200, description = "Email OTP dispatched", body = OtpSendResponse),
         (status = 400, description = "Invalid email format", body = ProblemDetails),
-        (status = 429, description = "Cooldown or daily rate limit exceeded", body = ProblemDetails),
+        (status = 429, description = "Cooldown, per-email, per-IP, or global hourly rate limit exceeded", body = ProblemDetails),
         (status = 503, description = "Email login disabled or SMTP error", body = ProblemDetails)
     )
 )]
 pub async fn email_send(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
     Json(req): Json<EmailSendRequest>,
 ) -> Result<Json<OtpSendResponse>, ApiError> {
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
     let resp = auth_svc::email_send(&state, &req.email, &client_ip).await?;
     Ok(Json(resp))
 }
@@ -163,14 +168,18 @@ pub async fn email_send(
         (status = 200, description = "Email OTP verified", body = AuthResponse),
         (status = 400, description = "Invalid input", body = ProblemDetails),
         (status = 401, description = "Invalid or expired OTP", body = ProblemDetails),
-        (status = 409, description = "Device limit exceeded", body = ProblemDetails)
+        (status = 409, description = "Device limit exceeded", body = ProblemDetails),
+        (status = 429, description = "Too many failed verification attempts from this IP", body = ProblemDetails)
     )
 )]
 pub async fn email_verify(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
     Json(req): Json<EmailVerifyRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
-    let resp = auth_svc::email_verify(&state, req).await?;
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let resp = auth_svc::email_verify(&state, req, &client_ip).await?;
     Ok(Json(resp))
 }
 
@@ -257,22 +266,107 @@ pub async fn logout(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
+/// Optional TCP peer. Missing `ConnectInfo` (oneshot smoke tests) does not reject the request.
+pub struct ClientPeer(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for ClientPeer
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0);
+        Ok(ClientPeer(peer))
+    }
+}
+
+/// Client IP for OTP rate limits.
+///
+/// `trust_proxy` must be set only behind Caddy. The leftmost `X-Forwarded-For`
+/// hop is client-controlled; Caddy's real client is the address it appends or sets,
+/// so the rightmost hop that parses as an IP is the one we keep. When the proxy
+/// is not trusted, forwarded headers are ignored and the TCP peer is used if the
+/// server actually saw the socket.
+fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool, peer: Option<SocketAddr>) -> String {
+    if !trust_proxy {
+        return match peer {
+            Some(addr) => addr.ip().to_string(),
+            None => "unknown".to_string(),
+        };
+    }
+
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff
+        if let Some(ip) = xff
             .split(',')
-            .next()
+            .rev()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|hop| !hop.is_empty())
+            .find_map(|hop| hop.parse::<IpAddr>().ok())
         {
-            return first.to_string();
+            return ip.to_string();
         }
     }
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let trimmed = xri.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if let Ok(ip) = real_ip.trim().parse::<IpAddr>() {
+            return ip.to_string();
         }
     }
+
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with(xff: Option<&str>, real_ip: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = xff {
+            headers.insert("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        }
+        if let Some(value) = real_ip {
+            headers.insert("x-real-ip", HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn untrusted_proxy_ignores_spoofed_forwarded_for() {
+        let headers = headers_with(Some("9.9.9.9, 1.2.3.4"), Some("8.8.8.8"));
+        assert_eq!(extract_client_ip(&headers, false, None), "unknown");
+
+        let peer: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, false, Some(peer)),
+            "203.0.113.5"
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_uses_rightmost_valid_forwarded_for() {
+        let headers = headers_with(Some("1.2.3.4, 5.6.7.8"), Some("9.9.9.9"));
+        let peer: SocketAddr = "198.51.100.10:5555".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, true, Some(peer)), "5.6.7.8");
+    }
+
+    #[test]
+    fn trusted_proxy_skips_garbage_hops_then_falls_back() {
+        let skipped = headers_with(Some("not-an-ip, 1.2.3.4, still-bad"), None);
+        assert_eq!(extract_client_ip(&skipped, true, None), "1.2.3.4");
+
+        let trailing = headers_with(Some("9.9.9.9, garbage"), None);
+        assert_eq!(extract_client_ip(&trailing, true, None), "9.9.9.9");
+
+        let real_ip = headers_with(Some("nope, also-nope"), Some("203.0.113.10"));
+        assert_eq!(extract_client_ip(&real_ip, true, None), "203.0.113.10");
+
+        let neither = headers_with(Some("nope"), Some("not-an-ip"));
+        assert_eq!(extract_client_ip(&neither, true, None), "unknown");
+    }
 }

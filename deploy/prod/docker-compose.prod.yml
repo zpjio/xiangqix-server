@@ -27,6 +27,8 @@ services:
       XQS_BIND: "0.0.0.0:8080"
       XQS_LOG_FORMAT: "json"
       XQS_AUTO_MIGRATE: "true"
+      # TLS terminates at the caddy service. Direct exposure of this container must set false.
+      XQS_TRUST_PROXY: "true"
       DATABASE_URL: "postgres://xqs:${POSTGRES_PASSWORD}@postgres:5432/xqs"
       REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379"
     depends_on:
