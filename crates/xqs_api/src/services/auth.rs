@@ -12,8 +12,8 @@ use serde_json::json;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 use xq_sync_proto::{
-    validate_entity_id, AuthResponse, DeviceInfo, EmailVerifyRequest, LogoutRequest,
-    OtpSendResponse, Platform, QrTicketConfirmRequest, QrTicketCreateRequest,
+    validate_entity_id, AuthResponse, DeviceInfo, EmailOtpPurpose, EmailVerifyRequest,
+    LogoutRequest, OtpSendResponse, Platform, QrTicketConfirmRequest, QrTicketCreateRequest,
     QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse, QrTicketStatus,
     RefreshRequest, TokenPair, UpdateProfileRequest, UserProfile, WeappLoginRequest,
 };
@@ -49,6 +49,17 @@ struct QrTicketRecord {
 struct StoredEmailOtp {
     code_hash: String,
     attempts: u32,
+    /// Redundant with the Redis key so a mismatched key cannot be reused across purposes.
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+fn email_otp_key(purpose: EmailOtpPurpose, email_hash: &str) -> String {
+    format!("otp:email:{}:{email_hash}", purpose.as_str())
+}
+
+fn legacy_email_otp_key(email_hash: &str) -> String {
+    format!("otp:email:{email_hash}")
 }
 
 fn qr_ticket_key(ticket_id: Uuid) -> String {
@@ -829,13 +840,25 @@ pub async fn poll_qr_ticket(
 pub async fn email_send(
     state: &AppState,
     raw_email: &str,
+    purpose: Option<EmailOtpPurpose>,
     client_ip: &str,
 ) -> Result<OtpSendResponse, ApiError> {
-    if !state.config.features.email_login_enabled {
-        return Err(ApiError::service_unavailable(
-            "email_login_disabled",
-            "Email OTP login is currently disabled",
-        ));
+    // Missing purpose defaults to login for older clients.
+    let purpose = purpose.unwrap_or(EmailOtpPurpose::Login);
+    match purpose {
+        EmailOtpPurpose::Login if !state.config.features.email_login_enabled => {
+            return Err(ApiError::service_unavailable(
+                "email_login_disabled",
+                "Email OTP login is currently disabled",
+            ));
+        }
+        EmailOtpPurpose::Bind if !state.config.features.email_bind_enabled => {
+            return Err(ApiError::service_unavailable(
+                "email_bind_disabled",
+                "Email OTP binding is currently disabled",
+            ));
+        }
+        _ => {}
     }
 
     let email = normalize_email(raw_email)?;
@@ -901,6 +924,7 @@ pub async fn email_send(
     let otp_record = StoredEmailOtp {
         code_hash: sha256_hex(&code),
         attempts: 0,
+        purpose: Some(purpose.as_str().to_string()),
     };
     let serialized = serde_json::to_string(&otp_record)
         .map_err(|e| ApiError::internal(format!("serialize OTP: {e}")))?;
@@ -908,15 +932,24 @@ pub async fn email_send(
     // Leave the cooldown in place when SMTP fails so a down provider cannot be retried in a storm.
     state.email.send_otp(&email, &code).await?;
 
+    let otp_key = email_otp_key(purpose, &email_hash);
     state
         .ephemeral
-        .set_ex(
-            &format!("otp:email:{email_hash}"),
-            &serialized,
-            EMAIL_OTP_TTL_SEC,
-        )
+        .set_ex(&otp_key, &serialized, EMAIL_OTP_TTL_SEC)
         .await
         .map_err(ApiError::internal)?;
+
+    // Dual-write legacy key for login-purpose codes so in-flight old clients can still verify.
+    if purpose == EmailOtpPurpose::Login {
+        let _ = state
+            .ephemeral
+            .set_ex(
+                &legacy_email_otp_key(&email_hash),
+                &serialized,
+                EMAIL_OTP_TTL_SEC,
+            )
+            .await;
+    }
 
     Ok(OtpSendResponse {
         sent: true,
@@ -925,42 +958,78 @@ pub async fn email_send(
     })
 }
 
-/// Verify an email OTP against the shared Redis state, consuming it on success.
+/// Verify an email OTP for a specific purpose, consuming it on success.
 ///
-/// Shared by email login and email binding so both paths inherit the same
-/// rate limiting, attempt counting, and cooldown semantics.
+/// Login and bind use distinct Redis keys so a bind code cannot create a new
+/// account via `/v1/auth/email/verify` (and vice versa).
 async fn verify_email_otp(
     state: &AppState,
     email: &str,
     code: &str,
+    purpose: EmailOtpPurpose,
     client_ip: &str,
 ) -> Result<(), ApiError> {
     if verify_failures_blocked(state, client_ip).await? {
         return Err(otp_verify_rate_limited());
     }
 
-    let otp_key = format!("otp:email:{}", sha256_hex(email));
+    let email_hash = sha256_hex(email);
+    let primary_key = email_otp_key(purpose, &email_hash);
+    let legacy_key = legacy_email_otp_key(&email_hash);
 
-    let Some(raw) = state
+    let (otp_key, raw) = match state
         .ephemeral
-        .get(&otp_key)
+        .get(&primary_key)
         .await
         .map_err(ApiError::internal)?
-    else {
-        record_verify_failure(state, client_ip).await?;
-        return Err(ApiError::unauthorized(
-            "otp_expired_or_missing",
-            "verification code missing or expired",
-        ));
+    {
+        Some(raw) => (primary_key.clone(), raw),
+        // Dual-read: login-purpose verify may consume a pre-purpose legacy key.
+        None if purpose == EmailOtpPurpose::Login => {
+            match state
+                .ephemeral
+                .get(&legacy_key)
+                .await
+                .map_err(ApiError::internal)?
+            {
+                Some(raw) => (legacy_key.clone(), raw),
+                None => {
+                    record_verify_failure(state, client_ip).await?;
+                    return Err(ApiError::unauthorized(
+                        "otp_expired_or_missing",
+                        "verification code missing or expired",
+                    ));
+                }
+            }
+        }
+        None => {
+            record_verify_failure(state, client_ip).await?;
+            return Err(ApiError::unauthorized(
+                "otp_expired_or_missing",
+                "verification code missing or expired",
+            ));
+        }
     };
 
     let mut otp: StoredEmailOtp = serde_json::from_str(&raw)
         .map_err(|e| ApiError::internal(format!("parse OTP state: {e}")))?;
 
+    if let Some(stored) = otp.purpose.as_deref() {
+        if stored != purpose.as_str() {
+            record_verify_failure(state, client_ip).await?;
+            return Err(ApiError::unauthorized(
+                "otp_purpose_mismatch",
+                "verification code was issued for a different purpose",
+            ));
+        }
+    }
+
     if sha256_hex(code.trim()) != otp.code_hash {
         otp.attempts = otp.attempts.saturating_add(1);
         if otp.attempts >= EMAIL_MAX_ATTEMPTS {
             let _ = state.ephemeral.del(&otp_key).await;
+            let _ = state.ephemeral.del(&primary_key).await;
+            let _ = state.ephemeral.del(&legacy_key).await;
         } else if let Ok(updated) = serde_json::to_string(&otp) {
             let _ = state.ephemeral.set_ex(&otp_key, &updated, 300).await;
         }
@@ -971,7 +1040,8 @@ async fn verify_email_otp(
         ));
     }
 
-    let _ = state.ephemeral.del(&otp_key).await;
+    let _ = state.ephemeral.del(&primary_key).await;
+    let _ = state.ephemeral.del(&legacy_key).await;
     Ok(())
 }
 
@@ -989,7 +1059,7 @@ pub async fn email_verify(
 
     let email = normalize_email(&req.email)?;
     let device_id = sanitize_device_id(&req.device_id)?;
-    verify_email_otp(state, &email, &req.code, client_ip).await?;
+    verify_email_otp(state, &email, &req.code, EmailOtpPurpose::Login, client_ip).await?;
 
     let mut tx = state.db.begin().await?;
     let user_id = find_or_create_email_user(&mut tx, &email).await?;
@@ -1028,15 +1098,15 @@ pub async fn bind_email(
     code: &str,
     client_ip: &str,
 ) -> Result<UserProfile, ApiError> {
-    if !state.config.features.email_login_enabled {
+    if !state.config.features.email_bind_enabled {
         return Err(ApiError::service_unavailable(
-            "email_login_disabled",
-            "Email OTP is currently disabled",
+            "email_bind_disabled",
+            "Email OTP binding is currently disabled",
         ));
     }
 
     let email = normalize_email(raw_email)?;
-    verify_email_otp(state, &email, code, client_ip).await?;
+    verify_email_otp(state, &email, code, EmailOtpPurpose::Bind, client_ip).await?;
 
     let email_uid = sha256_hex(&email);
     let mut tx = state.db.begin().await?;

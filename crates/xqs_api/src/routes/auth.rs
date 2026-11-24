@@ -145,7 +145,7 @@ pub async fn confirm_qr_ticket(
         (status = 200, description = "Email OTP dispatched", body = OtpSendResponse),
         (status = 400, description = "Invalid email format", body = ProblemDetails),
         (status = 429, description = "Cooldown, per-email, per-IP, or global hourly rate limit exceeded", body = ProblemDetails),
-        (status = 503, description = "Email login disabled or SMTP error", body = ProblemDetails)
+        (status = 503, description = "Email login/bind disabled or SMTP error", body = ProblemDetails)
     )
 )]
 pub async fn email_send(
@@ -155,7 +155,7 @@ pub async fn email_send(
     Json(req): Json<EmailSendRequest>,
 ) -> Result<Json<OtpSendResponse>, ApiError> {
     let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
-    let resp = auth_svc::email_send(&state, &req.email, &client_ip).await?;
+    let resp = auth_svc::email_send(&state, &req.email, req.purpose, &client_ip).await?;
     Ok(Json(resp))
 }
 
@@ -169,7 +169,8 @@ pub async fn email_send(
         (status = 400, description = "Invalid input", body = ProblemDetails),
         (status = 401, description = "Invalid or expired OTP", body = ProblemDetails),
         (status = 409, description = "Device limit exceeded", body = ProblemDetails),
-        (status = 429, description = "Too many failed verification attempts from this IP", body = ProblemDetails)
+        (status = 429, description = "Too many failed verification attempts from this IP", body = ProblemDetails),
+        (status = 503, description = "Email login disabled", body = ProblemDetails)
     )
 )]
 pub async fn email_verify(

@@ -118,7 +118,7 @@
         "type": "object"
       },
       "EmailBindRequest": {
-        "description": "Email binding request for an already authenticated user.\n\nDistinct from `EmailVerifyRequest`: binding attaches an email identity to an\nexisting account and never issues a new session. Sending the code reuses\n`POST /v1/auth/email/send`.",
+        "description": "Email binding request for an already authenticated user.\n\nDistinct from `EmailVerifyRequest`: binding attaches an email identity to an\nexisting account and never issues a new session. Clients must send the OTP\nwith `EmailSendRequest.purpose = bind` (`POST /v1/auth/email/send`).",
         "properties": {
           "code": {
             "type": "string"
@@ -133,6 +133,14 @@
         ],
         "type": "object"
       },
+      "EmailOtpPurpose": {
+        "description": "Purpose of an email OTP: login issues a session; bind attaches mailbox ownership.",
+        "enum": [
+          "login",
+          "bind"
+        ],
+        "type": "string"
+      },
       "EmailSendRequest": {
         "description": "Email OTP send request.",
         "properties": {
@@ -144,6 +152,17 @@
           },
           "email": {
             "type": "string"
+          },
+          "purpose": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailOtpPurpose",
+                "description": "When omitted, servers treat the request as `login` for backward compatibility."
+              }
+            ]
           }
         },
         "required": [
@@ -384,6 +403,10 @@
         "description": "Remote feature switches exposed via `/v1/meta`.",
         "properties": {
           "cloudBooksEnabled": {
+            "type": "boolean"
+          },
+          "emailBindEnabled": {
+            "description": "Allows `POST /v1/auth/email/send` with `purpose=bind` and `POST /v1/me/email/bind`.",
             "type": "boolean"
           },
           "emailLoginEnabled": {
@@ -1569,7 +1592,7 @@
                 }
               }
             },
-            "description": "Email login disabled or SMTP error"
+            "description": "Email login/bind disabled or SMTP error"
           }
         },
         "tags": [
@@ -1640,6 +1663,16 @@
               }
             },
             "description": "Too many failed verification attempts from this IP"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Email login disabled"
           }
         },
         "tags": [

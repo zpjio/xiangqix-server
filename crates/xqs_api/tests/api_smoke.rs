@@ -50,6 +50,7 @@ fn test_config(database_url: &str, allow_dev_auth: bool) -> Config {
         cfg.features.weapp_login_enabled = true;
         cfg.features.qr_weapp_login_enabled = true;
         cfg.features.email_login_enabled = true;
+        cfg.features.email_bind_enabled = true;
     }
     cfg
 }
@@ -128,7 +129,32 @@ async fn v1_meta_exposes_protocol_and_flags() {
     assert!(meta.features.weapp_login_enabled);
     assert!(meta.features.qr_weapp_login_enabled);
     assert!(meta.features.email_login_enabled);
+    assert!(meta.features.email_bind_enabled);
     assert!(!meta.features.sms_login_enabled);
+    assert!(meta.login_methods.iter().any(|m| m == "email"));
+}
+
+#[tokio::test]
+async fn openapi_documents_email_otp_purpose() {
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (status, _, body) = send_json(&app, Method::GET, "/openapi.json", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    let schemas = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas");
+    assert!(schemas.contains_key("EmailOtpPurpose"));
+    assert!(schemas.contains_key("EmailSendRequest"));
+    let send = schemas.get("EmailSendRequest").unwrap();
+    let props = send.get("properties").and_then(Value::as_object).unwrap();
+    assert!(props.contains_key("purpose"));
+    let features = schemas
+        .get("MetaFeatureFlags")
+        .and_then(|v| v.get("properties"))
+        .and_then(Value::as_object)
+        .unwrap();
+    assert!(features.contains_key("emailBindEnabled"));
 }
 
 #[tokio::test]
@@ -217,6 +243,53 @@ async fn sms_returns_503_when_disabled_and_redeem_requires_auth() {
     assert_eq!(st_redeem, StatusCode::UNAUTHORIZED);
     let p_redeem: ProblemDetails = serde_json::from_slice(&body_redeem).unwrap();
     assert_eq!(p_redeem.code, "missing_token");
+}
+
+#[tokio::test]
+async fn email_otp_flags_gate_send_and_login_methods() {
+    // Production-like: bind on, login off.
+    let mut cfg = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    cfg.features.email_bind_enabled = true;
+    cfg.features.email_login_enabled = false;
+    cfg.allow_dev_auth = true; // so SMTP-less send can succeed when flag allows
+    let app = build_app(cfg).unwrap();
+
+    let (st_meta, _, body_meta) = send_json(&app, Method::GET, "/v1/meta", None, None).await;
+    assert_eq!(st_meta, StatusCode::OK);
+    let meta: MetaResponse = serde_json::from_slice(&body_meta).unwrap();
+    assert!(meta.features.email_bind_enabled);
+    assert!(!meta.features.email_login_enabled);
+    assert!(!meta.login_methods.iter().any(|m| m == "email"));
+
+    let (st_login_send, _, body_login_send) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/send",
+        None,
+        Some(json!({"email": "player@example.com", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(st_login_send, StatusCode::SERVICE_UNAVAILABLE);
+    let p_login: ProblemDetails = serde_json::from_slice(&body_login_send).unwrap();
+    assert_eq!(p_login.code, "email_login_disabled");
+
+    let (st_bind_off, _, body_bind_off) = {
+        let mut cfg2 = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+        cfg2.features.email_bind_enabled = false;
+        cfg2.features.email_login_enabled = false;
+        let app2 = build_app(cfg2).unwrap();
+        send_json(
+            &app2,
+            Method::POST,
+            "/v1/auth/email/send",
+            None,
+            Some(json!({"email": "player@example.com", "purpose": "bind"})),
+        )
+        .await
+    };
+    assert_eq!(st_bind_off, StatusCode::SERVICE_UNAVAILABLE);
+    let p_bind: ProblemDetails = serde_json::from_slice(&body_bind_off).unwrap();
+    assert_eq!(p_bind.code, "email_bind_disabled");
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@
 1. **多身份模型**：`users` 1—N `identities(provider, provider_uid)`，支持 `wechat_weapp`、`wechat_union`、`email`、`phone`、`apple`。
 2. **小程序一键登录**：使用 `wechat_weapp`（`{appid}:{openid}`）作为个人主体阶段的主身份。
 3. **桌面端 / Web 扫码登录**：采用类似 RFC 8628 的设备授权流程，服务端调用 `wxacode.getUnlimited` 生成携带 `scene=ticket_id` 的**小程序码**；用户微信扫码进入小程序确认页授权后，桌面端长轮询换取同一个 `user_id` 的令牌。
-4. **辅助登录与可插拔开关**：新增**邮箱验证码**（阿里云 DirectMail）作为非微信环境备用；手机号短信接口保留契约并通过 `/v1/meta` 的 `features.smsLoginEnabled` 开关控制。
+4. **邮箱绑定与可插拔开关**：邮箱验证码（阿里云 DirectMail）用于已登录账号的绑定/换绑（`purpose=bind`）；`purpose=login` / `/v1/auth/email/verify` 保留契约但默认关闭（`emailLoginEnabled`）。绑定由 `emailBindEnabled` 独立门控。手机号短信接口保留契约并通过 `smsLoginEnabled` 控制展示。
 5. **平滑升级**：日后变更为企业主体并绑定开放平台后，可为已有用户补录 `wechat_union`，无需重构客户端。
 
 ## 令牌安全

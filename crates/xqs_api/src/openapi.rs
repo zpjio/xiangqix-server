@@ -2,8 +2,9 @@
 
 use utoipa::OpenApi;
 use xq_sync_proto::{
-    AuthResponse, BookmarkPayloadV1, DeviceInfo, DevicesResponse, EmailBindRequest, EmailSendRequest,
-    EmailVerifyRequest, EntitlementsResponse, EntityType, FolderPayloadV1, GamePayloadV1,
+    AuthResponse, BookmarkPayloadV1, DeviceInfo, DevicesResponse, EmailBindRequest, EmailOtpPurpose,
+    EmailSendRequest, EmailVerifyRequest, EntitlementsResponse, EntityType, FolderPayloadV1,
+    GamePayloadV1,
     HealthResponse, KvPayloadV1, LogoutRequest, MetaFeatureFlags, MetaMinClientVersions,
     MetaResponse, MistakeCardPayloadV1, MistakeReviewState, Mutation, MutationOp, MutationResult,
     MutationStatus, OtpSendResponse, PlanFeaturesDto, Platform, PrefPayloadV1, ProblemDetails,
@@ -82,6 +83,7 @@ use xq_sync_proto::{
         QrTicketPollResponse,
         QrTicketPreviewResponse,
         QrTicketConfirmRequest,
+        EmailOtpPurpose,
         EmailSendRequest,
         EmailVerifyRequest,
         EmailBindRequest,

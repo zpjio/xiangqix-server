@@ -64,13 +64,13 @@ impl EmailSender {
         })?;
 
         let body = format!(
-            "您的象棋X 登录验证码为：{code}\n\n验证码 10 分钟内有效，请勿泄露给他人。如非本人操作请忽略本邮件。\n\nXiangqiX Verification Code: {code} (valid for 10 minutes).\n"
+            "您的象棋X 邮箱验证码为：{code}\n\n验证码 10 分钟内有效，请勿泄露给他人。如非本人操作请忽略本邮件。\n\nXiangqiX Email Verification Code: {code} (valid for 10 minutes).\n"
         );
 
         let message = Message::builder()
             .from(from_mailbox)
             .to(to_mailbox)
-            .subject("【象棋X】登录验证码")
+            .subject("【象棋X】邮箱验证码")
             .header(ContentType::TEXT_PLAIN)
             .body(body)
             .map_err(|e| ApiError::internal(format!("build OTP email failed: {e}")))?;

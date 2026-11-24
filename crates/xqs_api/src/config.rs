@@ -191,6 +191,11 @@ impl Config {
             ),
             email_login_enabled: env_bool(
                 "XQS_FLAG_EMAIL_LOGIN_ENABLED",
+                // Login is off by default; binding is the primary email OTP path.
+                false,
+            ),
+            email_bind_enabled: env_bool(
+                "XQS_FLAG_EMAIL_BIND_ENABLED",
                 smtp_configured || cfg.allow_dev_auth,
             ),
             sms_login_enabled: env_bool("XQS_FLAG_SMS_LOGIN_ENABLED", false),
