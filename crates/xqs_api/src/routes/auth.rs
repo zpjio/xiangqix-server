@@ -11,10 +11,10 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
 use xq_sync_proto::{
-    AuthResponse, EmailSendRequest, EmailVerifyRequest, LogoutRequest, OtpSendResponse,
+    AuthResponse, EmailBindRequest, EmailSendRequest, EmailVerifyRequest, LogoutRequest, OtpSendResponse,
     ProblemDetails, QrTicketConfirmRequest, QrTicketCreateRequest, QrTicketCreateResponse,
     QrTicketPollResponse, QrTicketPreviewResponse, RefreshRequest, SmsSendRequest,
-    SmsVerifyRequest, TokenPair, WeappLoginRequest,
+    SmsVerifyRequest, TokenPair, UserProfile, WeappLoginRequest,
 };
 
 use crate::error::ApiError;
@@ -181,6 +181,32 @@ pub async fn email_verify(
     let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
     let resp = auth_svc::email_verify(&state, req, &client_ip).await?;
     Ok(Json(resp))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/me/email/bind",
+    tag = "Account",
+    request_body = EmailBindRequest,
+    responses(
+        (status = 200, description = "Email bound or rebound to current account (replaces the previous email identity)", body = UserProfile),
+        (status = 401, description = "Unauthorized or invalid/expired OTP", body = ProblemDetails),
+        (status = 409, description = "Email already bound to another account", body = ProblemDetails),
+        (status = 429, description = "OTP verify rate limited", body = ProblemDetails),
+        (status = 503, description = "Email OTP disabled", body = ProblemDetails)
+    )
+)]
+pub async fn bind_email(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
+    Json(req): Json<EmailBindRequest>,
+) -> Result<Json<UserProfile>, ApiError> {
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let profile =
+        auth_svc::bind_email(&state, auth.user_id, &req.email, &req.code, &client_ip).await?;
+    Ok(Json(profile))
 }
 
 #[utoipa::path(

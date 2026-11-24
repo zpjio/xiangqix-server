@@ -116,6 +116,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/auth/email/send", post(routes::auth::email_send))
         .route("/v1/auth/email/verify", post(routes::auth::email_verify))
+        .route("/v1/me/email/bind", post(routes::auth::bind_email))
         .route("/v1/auth/sms/send", post(routes::auth::sms_send))
         .route("/v1/auth/sms/verify", post(routes::auth::sms_verify))
         .route("/v1/auth/refresh", post(routes::auth::refresh))

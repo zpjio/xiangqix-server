@@ -153,6 +153,7 @@ async fn openapi_json_contains_all_contract_paths() {
         "/v1/auth/refresh",
         "/v1/auth/logout",
         "/v1/me",
+        "/v1/me/email/bind",
         "/v1/me/devices",
         "/v1/me/devices/{session_id}",
         "/v1/me/entitlements",

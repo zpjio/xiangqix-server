@@ -925,25 +925,21 @@ pub async fn email_send(
     })
 }
 
-pub async fn email_verify(
+/// Verify an email OTP against the shared Redis state, consuming it on success.
+///
+/// Shared by email login and email binding so both paths inherit the same
+/// rate limiting, attempt counting, and cooldown semantics.
+async fn verify_email_otp(
     state: &AppState,
-    req: EmailVerifyRequest,
+    email: &str,
+    code: &str,
     client_ip: &str,
-) -> Result<AuthResponse, ApiError> {
-    if !state.config.features.email_login_enabled {
-        return Err(ApiError::service_unavailable(
-            "email_login_disabled",
-            "Email OTP login is currently disabled",
-        ));
-    }
-
-    let email = normalize_email(&req.email)?;
-    let device_id = sanitize_device_id(&req.device_id)?;
+) -> Result<(), ApiError> {
     if verify_failures_blocked(state, client_ip).await? {
         return Err(otp_verify_rate_limited());
     }
 
-    let otp_key = format!("otp:email:{}", sha256_hex(&email));
+    let otp_key = format!("otp:email:{}", sha256_hex(email));
 
     let Some(raw) = state
         .ephemeral
@@ -961,7 +957,7 @@ pub async fn email_verify(
     let mut otp: StoredEmailOtp = serde_json::from_str(&raw)
         .map_err(|e| ApiError::internal(format!("parse OTP state: {e}")))?;
 
-    if sha256_hex(req.code.trim()) != otp.code_hash {
+    if sha256_hex(code.trim()) != otp.code_hash {
         otp.attempts = otp.attempts.saturating_add(1);
         if otp.attempts >= EMAIL_MAX_ATTEMPTS {
             let _ = state.ephemeral.del(&otp_key).await;
@@ -976,6 +972,24 @@ pub async fn email_verify(
     }
 
     let _ = state.ephemeral.del(&otp_key).await;
+    Ok(())
+}
+
+pub async fn email_verify(
+    state: &AppState,
+    req: EmailVerifyRequest,
+    client_ip: &str,
+) -> Result<AuthResponse, ApiError> {
+    if !state.config.features.email_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "email_login_disabled",
+            "Email OTP login is currently disabled",
+        ));
+    }
+
+    let email = normalize_email(&req.email)?;
+    let device_id = sanitize_device_id(&req.device_id)?;
+    verify_email_otp(state, &email, &req.code, client_ip).await?;
 
     let mut tx = state.db.begin().await?;
     let user_id = find_or_create_email_user(&mut tx, &email).await?;
@@ -994,6 +1008,90 @@ pub async fn email_verify(
     tx.commit().await?;
 
     Ok(auth)
+}
+
+/// Attach or replace the email identity of an existing authenticated user.
+///
+/// Binding never creates a session: the caller is already signed in via
+/// another provider. The email OTP proves mailbox ownership; the identity row
+/// is then linked to `user_id` so future email logins resolve to the same
+/// account via `find_or_create_email_user`.
+///
+/// Rebinding is atomic: when a *different* email is submitted, the previous
+/// email identity is removed in the same transaction, so an account always has
+/// at most one recoverable mailbox. Submitting the already-bound email is a
+/// no-op; an email owned by a different account is rejected with 409.
+pub async fn bind_email(
+    state: &AppState,
+    user_id: Uuid,
+    raw_email: &str,
+    code: &str,
+    client_ip: &str,
+) -> Result<UserProfile, ApiError> {
+    if !state.config.features.email_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "email_login_disabled",
+            "Email OTP is currently disabled",
+        ));
+    }
+
+    let email = normalize_email(raw_email)?;
+    verify_email_otp(state, &email, code, client_ip).await?;
+
+    let email_uid = sha256_hex(&email);
+    let mut tx = state.db.begin().await?;
+
+    // Serialize concurrent binds/rebinds for this account: lock its current
+    // email identity row first, so a second rebind sees the committed result.
+    let _: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM identities WHERE user_id = $1 AND provider = 'email' LIMIT 1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let bound_user: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM identities WHERE provider = 'email' AND provider_uid = $1 FOR UPDATE",
+    )
+    .bind(&email_uid)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match bound_user {
+        Some(uid) if uid == user_id => {
+            // Idempotent: already bound to this account — keep it as-is.
+        }
+        Some(_) => {
+            return Err(ApiError::conflict(
+                "email_already_bound",
+                "this email is already bound to another account",
+            ));
+        }
+        None => {
+            // Rebind: drop any previous email identity so the new mailbox is
+            // the single recovery credential for this account.
+            sqlx::query("DELETE FROM identities WHERE user_id = $1 AND provider = 'email'")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+
+            let mask = mask_email(&email);
+            sqlx::query(
+                r#"
+                INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+                VALUES ($1, 'email', $2, $3, now())
+                "#,
+            )
+            .bind(user_id)
+            .bind(&email_uid)
+            .bind(json!({ "mask": mask }))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    load_user_profile_pool(&state.db, user_id).await
 }
 
 pub async fn rotate_refresh_token(

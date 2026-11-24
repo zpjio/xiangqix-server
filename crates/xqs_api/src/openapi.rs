@@ -2,7 +2,7 @@
 
 use utoipa::OpenApi;
 use xq_sync_proto::{
-    AuthResponse, BookmarkPayloadV1, DeviceInfo, DevicesResponse, EmailSendRequest,
+    AuthResponse, BookmarkPayloadV1, DeviceInfo, DevicesResponse, EmailBindRequest, EmailSendRequest,
     EmailVerifyRequest, EntitlementsResponse, EntityType, FolderPayloadV1, GamePayloadV1,
     HealthResponse, KvPayloadV1, LogoutRequest, MetaFeatureFlags, MetaMinClientVersions,
     MetaResponse, MistakeCardPayloadV1, MistakeReviewState, Mutation, MutationOp, MutationResult,
@@ -32,6 +32,7 @@ use xq_sync_proto::{
         crate::routes::auth::confirm_qr_ticket,
         crate::routes::auth::email_send,
         crate::routes::auth::email_verify,
+        crate::routes::auth::bind_email,
         crate::routes::auth::sms_send,
         crate::routes::auth::sms_verify,
         crate::routes::auth::refresh,
@@ -83,6 +84,7 @@ use xq_sync_proto::{
         QrTicketConfirmRequest,
         EmailSendRequest,
         EmailVerifyRequest,
+        EmailBindRequest,
         SmsSendRequest,
         SmsVerifyRequest,
         OtpSendResponse,

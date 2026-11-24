@@ -117,6 +117,22 @@
         ],
         "type": "object"
       },
+      "EmailBindRequest": {
+        "description": "Email binding request for an already authenticated user.\n\nDistinct from `EmailVerifyRequest`: binding attaches an email identity to an\nexisting account and never issues a new session. Sending the code reuses\n`POST /v1/auth/email/send`.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "code"
+        ],
+        "type": "object"
+      },
       "EmailSendRequest": {
         "description": "Email OTP send request.",
         "properties": {
@@ -2244,6 +2260,76 @@
               }
             },
             "description": "Session not found"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/me/email/bind": {
+      "post": {
+        "operationId": "bind_email",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmailBindRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            },
+            "description": "Email bound or rebound to current account (replaces the previous email identity)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized or invalid/expired OTP"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Email already bound to another account"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "OTP verify rate limited"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Email OTP disabled"
           }
         },
         "tags": [
