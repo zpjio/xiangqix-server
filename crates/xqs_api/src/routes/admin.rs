@@ -1007,6 +1007,17 @@ pub async fn grant_user_entitlement(
 
     tx.commit().await?;
 
+    let dedupe = format!("activated:admin:{ent_id}");
+    crate::services::messages::notify_membership_activated(
+        &state.db,
+        user_id,
+        &plan_code,
+        Some(ends_at),
+        "管理员赠送",
+        Some(&dedupe),
+    )
+    .await;
+
     write_audit_log(
         &state.db,
         Some(user_id),
@@ -3173,4 +3184,83 @@ pub async fn admin_patch_billing_sku(
     )
     .await;
     Ok(Json(json!({ "sku": after })))
+}
+
+pub async fn admin_list_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let campaigns = crate::services::messages::admin_list_campaigns(&state.db).await?;
+    Ok(Json(json!({ "campaigns": campaigns })))
+}
+
+pub async fn admin_broadcast_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::services::messages::AdminBroadcastInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let campaign = crate::services::messages::admin_create_campaign(&state.db, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "messages.campaign_created",
+        &ip,
+        json!({
+            "campaignId": campaign.id,
+            "category": campaign.category,
+            "title": campaign.title,
+            "audience": campaign.audience,
+            "platforms": campaign.platforms,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "campaign": campaign })))
+}
+
+pub async fn admin_direct_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::services::messages::AdminDirectMessageInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let target_user_id = req.user_id;
+    let title_copy = req.title.trim().to_string();
+    let msg_id = crate::services::messages::admin_send_direct_message(&state.db, req).await?;
+    write_audit_log(
+        &state.db,
+        Some(target_user_id),
+        "admin",
+        "messages.direct_sent",
+        &ip,
+        json!({
+            "messageId": msg_id,
+            "title": title_copy,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "messageId": msg_id })))
+}
+
+pub async fn admin_patch_campaign(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(campaign_id): Path<Uuid>,
+    Json(req): Json<crate::services::messages::AdminPatchCampaignInput>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    crate::services::messages::admin_set_campaign_active(&state.db, campaign_id, req.active)
+        .await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "messages.campaign_toggled",
+        &ip,
+        json!({ "campaignId": campaign_id, "active": req.active }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }

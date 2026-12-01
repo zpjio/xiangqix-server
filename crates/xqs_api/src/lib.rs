@@ -165,6 +165,16 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/webhooks/dolopay",
             post(routes::billing::dolopay_webhook),
         )
+        .route("/v1/messages", get(routes::messages::list_messages))
+        .route(
+            "/v1/messages/unread-count",
+            get(routes::messages::unread_count),
+        )
+        .route("/v1/messages/read", post(routes::messages::mark_read))
+        .route(
+            "/v1/messages/{source}/{id}",
+            delete(routes::messages::delete_message),
+        )
         .route("/v1/sync/push", post(routes::sync::push_mutations))
         .route("/v1/sync/pull", get(routes::sync::pull_records))
         .route(
@@ -239,6 +249,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/admin/billing/skus/{code}",
             axum::routing::patch(routes::admin::admin_patch_billing_sku),
+        )
+        .route(
+            "/v1/admin/messages",
+            get(routes::admin::admin_list_messages),
+        )
+        .route(
+            "/v1/admin/messages/broadcast",
+            post(routes::admin::admin_broadcast_message),
+        )
+        .route(
+            "/v1/admin/messages/direct",
+            post(routes::admin::admin_direct_message),
+        )
+        .route(
+            "/v1/admin/messages/campaigns/{campaign_id}",
+            axum::routing::patch(routes::admin::admin_patch_campaign),
         )
         .route(
             "/v1/admin/content/packs",

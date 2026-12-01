@@ -527,6 +527,29 @@ pub async fn settle_dolopay_webhook(
     .await?;
 
     tx.commit().await?;
+
+    if payload.status.eq_ignore_ascii_case("PAID") && current_status != "paid" {
+        let end_ms_opt = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT ends_at FROM entitlements WHERE user_id = $1 AND source_ref = $2 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(format!("dolopay:{}", payload.order_id))
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let dedupe = format!("activated:dolopay:{}", payload.order_id);
+        crate::services::messages::notify_membership_activated(
+            &state.db,
+            user_id,
+            &plan_code,
+            end_ms_opt.flatten(),
+            "扫码支付",
+            Some(&dedupe),
+        )
+        .await;
+    }
+
     Ok(())
 }
 

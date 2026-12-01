@@ -1,0 +1,879 @@
+//! Inbox / site messages service:
+//! - Direct per-user messages (membership activation, expiry reminders, admin 1:1 DMs)
+//! - Segmented broadcast campaigns (`inbox_campaigns`) with per-user read/delete tracking
+//! - Platform filtering (`desktop` | `h5` | `weapp`) to keep WeChat Mini Program strictly compliant.
+
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool, Row};
+use uuid::Uuid;
+use xq_sync_proto::{
+    InboxListResponse, InboxMessageDto, MarkMessagesReadRequest, MessageActionType,
+    MessageCategory, MessageSource,
+};
+use xqs_domain::EffectiveEntitlement;
+
+use crate::error::ApiError;
+use crate::services::entitlements::load_effective_entitlement_pool;
+
+pub fn normalize_client_platform(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .unwrap_or("desktop")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "weapp" => "weapp",
+        "h5" | "mobile-h5" => "h5",
+        _ => "desktop",
+    }
+}
+
+pub fn matches_audience(audience: &str, eff: &EffectiveEntitlement, now: DateTime<Utc>) -> bool {
+    let is_paid = eff.plan_code != "free";
+    match audience {
+        "all" => true,
+        "free" => !is_paid,
+        "member" => is_paid,
+        "member_only" => eff.plan_code == "member",
+        "member_yearly" => eff.plan_code == "member_yearly",
+        "expiring_soon" => {
+            if !is_paid {
+                return false;
+            }
+            match eff.expires_at {
+                None => false, // Lifetime never expires
+                Some(exp) => exp > now && exp <= now + Duration::days(7),
+            }
+        }
+        _ => false,
+    }
+}
+
+pub struct DirectMessageInsert<'a> {
+    pub user_id: Uuid,
+    pub category: MessageCategory,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub platforms: &'a [&'a str],
+    pub action_type: MessageActionType,
+    pub action_label: Option<&'a str>,
+    pub action_target: Option<&'a str>,
+    pub dedupe_key: Option<&'a str>,
+}
+
+/// Inserts a direct message inside an existing transaction (or idempotently ignores duplicates via `dedupe_key`).
+pub async fn insert_direct_message_tx(
+    tx: &mut PgConnection,
+    msg: DirectMessageInsert<'_>,
+) -> Result<(), ApiError> {
+    let plats: Vec<String> = msg.platforms.iter().map(|s| (*s).to_string()).collect();
+    sqlx::query(
+        r#"
+        INSERT INTO user_messages (
+          user_id, category, title, body, platforms,
+          action_type, action_label, action_target, dedupe_key
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+        "#,
+    )
+    .bind(msg.user_id)
+    .bind(msg.category.as_str())
+    .bind(msg.title)
+    .bind(msg.body)
+    .bind(&plats)
+    .bind(msg.action_type.as_str())
+    .bind(msg.action_label)
+    .bind(msg.action_target)
+    .bind(msg.dedupe_key)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Automatically sends a membership activation/renewal confirmation message.
+pub async fn notify_membership_activated(
+    pool: &PgPool,
+    user_id: Uuid,
+    plan_code: &str,
+    ends_at: Option<DateTime<Utc>>,
+    source_label: &str,
+    dedupe_key: Option<&str>,
+) {
+    let plan_title = if plan_code == "member_yearly" {
+        "象棋X Pro 年卡/终身"
+    } else {
+        "象棋X Pro"
+    };
+    let expiry_text = match ends_at {
+        None => "永久有效（终身版）".to_string(),
+        Some(dt) => {
+            let utc8 = dt + Duration::hours(8);
+            format!("有效期至 {}", utc8.format("%Y-%m-%d"))
+        }
+    };
+    let title = format!("{plan_title}已生效");
+    let auto_play_tip = if plan_code == "member_yearly" {
+        "含桌面版连线「自动走棋」、"
+    } else {
+        ""
+    };
+    let body = format!(
+        "感谢您的支持！已通过{source_label}为您开通 {plan_title}（{expiry_text}）。{auto_play_tip}5,000 局云同步棋谱、5 台设备、整局复盘同步与 Pro 专业谱库已同步至您的桌面端与移动端。"
+    );
+
+    let Ok(mut conn) = pool.acquire().await else {
+        return;
+    };
+    let _ = insert_direct_message_tx(
+        &mut conn,
+        DirectMessageInsert {
+            user_id,
+            category: MessageCategory::Membership,
+            title: &title,
+            body: &body,
+            platforms: &["desktop", "h5", "weapp"],
+            action_type: MessageActionType::OpenSync,
+            action_label: Some("查看当前权益"),
+            action_target: None,
+            dedupe_key,
+        },
+    )
+    .await;
+}
+
+/// Lazily checks if a paid non-lifetime user is within 7 days / 3 days of expiration
+/// and inserts an idempotent reminder once per expiry cycle.
+pub async fn ensure_expiry_reminders(
+    pool: &PgPool,
+    user_id: Uuid,
+    eff: &EffectiveEntitlement,
+    now: DateTime<Utc>,
+) {
+    if eff.plan_code == "free" {
+        return;
+    }
+    let Some(exp) = eff.expires_at else {
+        return;
+    };
+    if exp <= now {
+        return;
+    }
+    let hours_left = (exp - now).num_hours();
+    let (threshold_tag, days_label) = if hours_left <= 72 {
+        ("3d", "不足 3 天")
+    } else if hours_left <= 7 * 24 {
+        ("7d", "不足 7 天")
+    } else {
+        return;
+    };
+
+    let utc8_date = (exp + Duration::hours(8)).format("%Y-%m-%d");
+    let dedupe_key = format!("expiry:{threshold_tag}:{}", exp.format("%Y%m%d"));
+    let title = format!("会员即将到期提醒（剩余{days_label}）");
+    let body = format!(
+        "您的「{}」将于 {} 到期。到期后本机棋谱与历史复盘报告永久保留不删档；如需延续 5,000 局云同步与 Pro 权益，可前往桌面端或 H5 续费，剩余天数将自动顺延。",
+        eff.plan_name, utc8_date
+    );
+
+    let Ok(mut conn) = pool.acquire().await else {
+        return;
+    };
+    // Keep promo/upgrade CTA off WeChat Mini Program (`weapp`), while still showing neutral reminder.
+    let _ = insert_direct_message_tx(
+        &mut conn,
+        DirectMessageInsert {
+            user_id,
+            category: MessageCategory::Membership,
+            title: &title,
+            body: &body,
+            platforms: &["desktop", "h5"],
+            action_type: MessageActionType::OpenUpgrade,
+            action_label: Some("立即续费（时长顺延）"),
+            action_target: None,
+            dedupe_key: Some(&format!("{dedupe_key}:paid_cta")),
+        },
+    )
+    .await;
+
+    let body_weapp = format!(
+        "您的「{}」将于 {} 到期。到期后本机棋谱与历史复盘报告永久保留不删档，云端已同步数据仍可正常查看。",
+        eff.plan_name, utc8_date
+    );
+    let _ = insert_direct_message_tx(
+        &mut conn,
+        DirectMessageInsert {
+            user_id,
+            category: MessageCategory::Membership,
+            title: &title,
+            body: &body_weapp,
+            platforms: &["weapp"],
+            action_type: MessageActionType::None,
+            action_label: None,
+            action_target: None,
+            dedupe_key: Some(&format!("{dedupe_key}:weapp")),
+        },
+    )
+    .await;
+}
+
+pub async fn list_user_inbox(
+    pool: &PgPool,
+    user_id: Uuid,
+    platform_raw: Option<&str>,
+    limit: i64,
+) -> Result<InboxListResponse, ApiError> {
+    let platform = normalize_client_platform(platform_raw);
+    let now = Utc::now();
+    let eff = load_effective_entitlement_pool(pool, user_id, now).await?;
+    ensure_expiry_reminders(pool, user_id, &eff, now).await;
+
+    let clamped = limit.clamp(1, 100);
+
+    // 1. Direct messages for this user & platform.
+    let direct_rows = sqlx::query(
+        r#"
+        SELECT id, category, title, body, action_type, action_label, action_target,
+               read_at, created_at
+        FROM user_messages
+        WHERE user_id = $1
+          AND deleted_at IS NULL
+          AND $2 = ANY(platforms)
+        ORDER BY created_at DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(user_id)
+    .bind(platform)
+    .bind(clamped)
+    .fetch_all(pool)
+    .await?;
+
+    let mut items: Vec<InboxMessageDto> = Vec::with_capacity(direct_rows.len() + 16);
+    for row in direct_rows {
+        let cat_str: String = row.get("category");
+        let act_str: String = row.get("action_type");
+        let read_at: Option<DateTime<Utc>> = row.get("read_at");
+        let created_at: DateTime<Utc> = row.get("created_at");
+        let mut action_type =
+            MessageActionType::from_str(&act_str).unwrap_or(MessageActionType::None);
+        let mut action_label: Option<String> = row.get("action_label");
+        let mut action_target: Option<String> = row.get("action_target");
+        // Hard compliance guard on weapp.
+        if platform == "weapp" && action_type == MessageActionType::OpenUpgrade {
+            action_type = MessageActionType::None;
+            action_label = None;
+            action_target = None;
+        }
+        items.push(InboxMessageDto {
+            id: row.get("id"),
+            source: MessageSource::Direct,
+            category: MessageCategory::from_str(&cat_str).unwrap_or(MessageCategory::System),
+            title: row.get("title"),
+            body: row.get("body"),
+            action_type,
+            action_label,
+            action_target,
+            read: read_at.is_some(),
+            created_at: created_at.timestamp_millis(),
+        });
+    }
+
+    // 2. Active broadcast campaigns matching platform & audience.
+    let campaign_rows = sqlx::query(
+        r#"
+        SELECT c.id, c.category, c.title, c.body, c.audience,
+               c.action_type, c.action_label, c.action_target, c.published_at,
+               r.read_at, r.deleted_at
+        FROM inbox_campaigns c
+        LEFT JOIN inbox_campaign_reads r
+          ON r.campaign_id = c.id AND r.user_id = $1
+        WHERE c.active = true
+          AND c.published_at <= $2
+          AND (c.expires_at IS NULL OR c.expires_at > $2)
+          AND $3 = ANY(c.platforms)
+        ORDER BY c.published_at DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .bind(platform)
+    .fetch_all(pool)
+    .await?;
+
+    for row in campaign_rows {
+        let deleted_at: Option<DateTime<Utc>> = row.get("deleted_at");
+        if deleted_at.is_some() {
+            continue;
+        }
+        let audience: String = row.get("audience");
+        if !matches_audience(&audience, &eff, now) {
+            continue;
+        }
+        let cat_str: String = row.get("category");
+        let act_str: String = row.get("action_type");
+        let read_at: Option<DateTime<Utc>> = row.get("read_at");
+        let published_at: DateTime<Utc> = row.get("published_at");
+        let mut action_type =
+            MessageActionType::from_str(&act_str).unwrap_or(MessageActionType::None);
+        let mut action_label: Option<String> = row.get("action_label");
+        let mut action_target: Option<String> = row.get("action_target");
+        if platform == "weapp" && action_type == MessageActionType::OpenUpgrade {
+            action_type = MessageActionType::None;
+            action_label = None;
+            action_target = None;
+        }
+        items.push(InboxMessageDto {
+            id: row.get("id"),
+            source: MessageSource::Campaign,
+            category: MessageCategory::from_str(&cat_str).unwrap_or(MessageCategory::System),
+            title: row.get("title"),
+            body: row.get("body"),
+            action_type,
+            action_label,
+            action_target,
+            read: read_at.is_some(),
+            created_at: published_at.timestamp_millis(),
+        });
+    }
+
+    items.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+    items.truncate(usize::try_from(clamped).unwrap_or(50));
+
+    let unread_count = u32::try_from(items.iter().filter(|m| !m.read).count()).unwrap_or(0);
+    Ok(InboxListResponse {
+        messages: items,
+        unread_count,
+    })
+}
+
+pub async fn get_unread_count(
+    pool: &PgPool,
+    user_id: Uuid,
+    platform_raw: Option<&str>,
+) -> Result<u32, ApiError> {
+    let inbox = list_user_inbox(pool, user_id, platform_raw, 50).await?;
+    Ok(inbox.unread_count)
+}
+
+pub async fn mark_messages_read(
+    pool: &PgPool,
+    user_id: Uuid,
+    platform_raw: Option<&str>,
+    req: MarkMessagesReadRequest,
+) -> Result<u32, ApiError> {
+    let platform = normalize_client_platform(platform_raw);
+    let now = Utc::now();
+
+    if req.all {
+        sqlx::query(
+            r#"
+            UPDATE user_messages
+            SET read_at = $2
+            WHERE user_id = $1 AND deleted_at IS NULL AND read_at IS NULL
+              AND $3 = ANY(platforms)
+            "#,
+        )
+        .bind(user_id)
+        .bind(now)
+        .bind(platform)
+        .execute(pool)
+        .await?;
+
+        let eff = load_effective_entitlement_pool(pool, user_id, now).await?;
+        let campaigns = sqlx::query(
+            r#"
+            SELECT id, audience
+            FROM inbox_campaigns
+            WHERE active = true
+              AND published_at <= $1
+              AND (expires_at IS NULL OR expires_at > $1)
+              AND $2 = ANY(platforms)
+            "#,
+        )
+        .bind(now)
+        .bind(platform)
+        .fetch_all(pool)
+        .await?;
+
+        for row in campaigns {
+            let audience: String = row.get("audience");
+            if !matches_audience(&audience, &eff, now) {
+                continue;
+            }
+            let cid: Uuid = row.get("id");
+            sqlx::query(
+                r#"
+                INSERT INTO inbox_campaign_reads (campaign_id, user_id, read_at)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (campaign_id, user_id) DO UPDATE
+                SET read_at = COALESCE(inbox_campaign_reads.read_at, excluded.read_at)
+                "#,
+            )
+            .bind(cid)
+            .bind(user_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    } else {
+        for item in req.items {
+            match item.source {
+                MessageSource::Direct => {
+                    sqlx::query(
+                        r#"
+                        UPDATE user_messages
+                        SET read_at = COALESCE(read_at, $3)
+                        WHERE id = $1 AND user_id = $2
+                        "#,
+                    )
+                    .bind(item.id)
+                    .bind(user_id)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+                }
+                MessageSource::Campaign => {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO inbox_campaign_reads (campaign_id, user_id, read_at)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (campaign_id, user_id) DO UPDATE
+                        SET read_at = COALESCE(inbox_campaign_reads.read_at, excluded.read_at)
+                        "#,
+                    )
+                    .bind(item.id)
+                    .bind(user_id)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+    }
+
+    get_unread_count(pool, user_id, Some(platform)).await
+}
+
+pub async fn delete_user_message(
+    pool: &PgPool,
+    user_id: Uuid,
+    source: MessageSource,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    match source {
+        MessageSource::Direct => {
+            sqlx::query("UPDATE user_messages SET deleted_at = $3 WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(user_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+        }
+        MessageSource::Campaign => {
+            sqlx::query(
+                r#"
+                INSERT INTO inbox_campaign_reads (campaign_id, user_id, deleted_at)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (campaign_id, user_id) DO UPDATE
+                SET deleted_at = excluded.deleted_at
+                "#,
+            )
+            .bind(id)
+            .bind(user_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Admin Message Push & Management
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminCampaignDto {
+    pub id: Uuid,
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    pub audience: String,
+    pub platforms: Vec<String>,
+    pub action_type: String,
+    pub action_label: Option<String>,
+    pub action_target: Option<String>,
+    pub active: bool,
+    pub read_count: i64,
+    pub published_at: i64,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBroadcastInput {
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    pub audience: String,
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub action_type: Option<String>,
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub action_target: Option<String>,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDirectMessageInput {
+    pub user_id: Uuid,
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub action_type: Option<String>,
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub action_target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPatchCampaignInput {
+    pub active: bool,
+}
+
+pub fn sanitize_platforms(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut set = HashSet::new();
+    let mut out = Vec::new();
+    for p in raw {
+        let clean = p.trim().to_ascii_lowercase();
+        if matches!(clean.as_str(), "desktop" | "h5" | "weapp") && set.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    if out.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_platforms",
+            "请至少选择一个目标平台（desktop / h5 / weapp）",
+        ));
+    }
+    Ok(out)
+}
+
+struct ValidatedMessageFields {
+    category: MessageCategory,
+    title: String,
+    body: String,
+    action_type: MessageActionType,
+    action_label: Option<String>,
+    action_target: Option<String>,
+}
+
+fn validate_message_fields(
+    category_raw: &str,
+    title_raw: &str,
+    body_raw: &str,
+    action_type_raw: Option<&str>,
+    action_label_raw: Option<&str>,
+    action_target_raw: Option<&str>,
+) -> Result<ValidatedMessageFields, ApiError> {
+    let category = MessageCategory::from_str(category_raw)
+        .map_err(|_| ApiError::bad_request("invalid_category", "消息分类无效"))?;
+    let title = title_raw.trim().to_string();
+    if title.is_empty() || title.chars().count() > 80 {
+        return Err(ApiError::bad_request(
+            "invalid_title",
+            "消息标题长度需在 1 ~ 80 字之间",
+        ));
+    }
+    let body = body_raw.trim().to_string();
+    if body.is_empty() || body.chars().count() > 1000 {
+        return Err(ApiError::bad_request(
+            "invalid_body",
+            "消息正文长度需在 1 ~ 1000 字之间",
+        ));
+    }
+    let action_type = MessageActionType::from_str(action_type_raw.unwrap_or("none"))
+        .map_err(|_| ApiError::bad_request("invalid_action_type", "动作类型无效"))?;
+    let action_label = action_label_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>());
+    let action_target = action_target_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(300).collect::<String>());
+
+    if action_type == MessageActionType::OpenUrl {
+        let ok = action_target
+            .as_deref()
+            .map(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .unwrap_or(false);
+        if !ok {
+            return Err(ApiError::bad_request(
+                "invalid_action_target",
+                "跳转链接必须以 https:// 或 http:// 开头",
+            ));
+        }
+    }
+
+    Ok(ValidatedMessageFields {
+        category,
+        title,
+        body,
+        action_type,
+        action_label,
+        action_target,
+    })
+}
+
+pub async fn admin_list_campaigns(pool: &PgPool) -> Result<Vec<AdminCampaignDto>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT c.id, c.category, c.title, c.body, c.audience, c.platforms,
+               c.action_type, c.action_label, c.action_target, c.active,
+               c.published_at, c.expires_at, c.created_at,
+               (SELECT COUNT(*)::bigint FROM inbox_campaign_reads r WHERE r.campaign_id = c.id AND r.read_at IS NOT NULL) AS read_count
+        FROM inbox_campaigns c
+        ORDER BY c.created_at DESC
+        LIMIT 100
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let published_at: DateTime<Utc> = row.get("published_at");
+            let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
+            let created_at: DateTime<Utc> = row.get("created_at");
+            AdminCampaignDto {
+                id: row.get("id"),
+                category: row.get("category"),
+                title: row.get("title"),
+                body: row.get("body"),
+                audience: row.get("audience"),
+                platforms: row.get("platforms"),
+                action_type: row.get("action_type"),
+                action_label: row.get("action_label"),
+                action_target: row.get("action_target"),
+                active: row.get("active"),
+                read_count: row.get("read_count"),
+                published_at: published_at.timestamp_millis(),
+                expires_at: expires_at.map(|dt| dt.timestamp_millis()),
+                created_at: created_at.timestamp_millis(),
+            }
+        })
+        .collect())
+}
+
+pub async fn admin_create_campaign(
+    pool: &PgPool,
+    req: AdminBroadcastInput,
+) -> Result<AdminCampaignDto, ApiError> {
+    let audience = req.audience.trim().to_ascii_lowercase();
+    if !matches!(
+        audience.as_str(),
+        "all" | "free" | "member" | "member_only" | "member_yearly" | "expiring_soon"
+    ) {
+        return Err(ApiError::bad_request("invalid_audience", "目标受众无效"));
+    }
+    let platforms = sanitize_platforms(&req.platforms)?;
+    let ValidatedMessageFields {
+        category,
+        title,
+        body,
+        action_type,
+        action_label,
+        action_target,
+    } = validate_message_fields(
+        &req.category,
+        &req.title,
+        &req.body,
+        req.action_type.as_deref(),
+        req.action_label.as_deref(),
+        req.action_target.as_deref(),
+    )?;
+
+    let now = Utc::now();
+    let expires_at = req
+        .expires_in_days
+        .filter(|d| *d > 0)
+        .map(|d| now + Duration::days(d.min(365)));
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO inbox_campaigns (
+          category, title, body, audience, platforms,
+          action_type, action_label, action_target, active, published_at, expires_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, $9, $10)
+        RETURNING id
+        "#,
+    )
+    .bind(category.as_str())
+    .bind(&title)
+    .bind(&body)
+    .bind(&audience)
+    .bind(&platforms)
+    .bind(action_type.as_str())
+    .bind(&action_label)
+    .bind(&action_target)
+    .bind(now)
+    .bind(expires_at)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(AdminCampaignDto {
+        id,
+        category: category.as_str().to_string(),
+        title,
+        body,
+        audience,
+        platforms,
+        action_type: action_type.as_str().to_string(),
+        action_label,
+        action_target,
+        active: true,
+        read_count: 0,
+        published_at: now.timestamp_millis(),
+        expires_at: expires_at.map(|dt| dt.timestamp_millis()),
+        created_at: now.timestamp_millis(),
+    })
+}
+
+pub async fn admin_send_direct_message(
+    pool: &PgPool,
+    req: AdminDirectMessageInput,
+) -> Result<Uuid, ApiError> {
+    let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1")
+        .bind(req.user_id)
+        .fetch_optional(pool)
+        .await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found("user_not_found", "目标用户不存在"));
+    }
+    let platforms = sanitize_platforms(&req.platforms)?;
+    let ValidatedMessageFields {
+        category,
+        title,
+        body,
+        action_type,
+        action_label,
+        action_target,
+    } = validate_message_fields(
+        &req.category,
+        &req.title,
+        &req.body,
+        req.action_type.as_deref(),
+        req.action_label.as_deref(),
+        req.action_target.as_deref(),
+    )?;
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO user_messages (
+          user_id, category, title, body, platforms,
+          action_type, action_label, action_target
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        RETURNING id
+        "#,
+    )
+    .bind(req.user_id)
+    .bind(category.as_str())
+    .bind(&title)
+    .bind(&body)
+    .bind(&platforms)
+    .bind(action_type.as_str())
+    .bind(&action_label)
+    .bind(&action_target)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(id)
+}
+
+pub async fn admin_set_campaign_active(
+    pool: &PgPool,
+    id: Uuid,
+    active: bool,
+) -> Result<(), ApiError> {
+    let affected = sqlx::query("UPDATE inbox_campaigns SET active = $2 WHERE id = $1")
+        .bind(id)
+        .bind(active)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if affected == 0 {
+        return Err(ApiError::not_found("campaign_not_found", "消息公告不存在"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use xqs_domain::PlanFeatures;
+
+    use super::*;
+
+    fn eff_with(plan_code: &str, expires_at: Option<DateTime<Utc>>) -> EffectiveEntitlement {
+        EffectiveEntitlement {
+            plan_code: plan_code.to_string(),
+            plan_name: plan_code.to_string(),
+            expires_at,
+            features: PlanFeatures::default(),
+        }
+    }
+
+    #[test]
+    fn audience_matching_handles_tiers_and_expiring_soon() {
+        let now = Utc::now();
+        let free = eff_with("free", None);
+        let monthly = eff_with("member", Some(now + Duration::days(20)));
+        let expiring = eff_with("member", Some(now + Duration::days(3)));
+        let lifetime = eff_with("member_yearly", None);
+
+        assert!(matches_audience("all", &free, now));
+        assert!(matches_audience("free", &free, now));
+        assert!(!matches_audience("member", &free, now));
+
+        assert!(matches_audience("member", &monthly, now));
+        assert!(matches_audience("member_only", &monthly, now));
+        assert!(!matches_audience("member_yearly", &monthly, now));
+        assert!(!matches_audience("expiring_soon", &monthly, now));
+
+        assert!(matches_audience("expiring_soon", &expiring, now));
+        assert!(!matches_audience("expiring_soon", &lifetime, now));
+        assert!(matches_audience("member_yearly", &lifetime, now));
+    }
+
+    #[test]
+    fn sanitize_platforms_filters_and_rejects_empty() {
+        let res = sanitize_platforms(&[
+            "Desktop".to_string(),
+            "H5".to_string(),
+            "invalid".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(res, vec!["desktop".to_string(), "h5".to_string()]);
+        assert!(sanitize_platforms(&["weapp_unknown".to_string()]).is_err());
+    }
+}

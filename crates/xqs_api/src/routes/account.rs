@@ -301,6 +301,17 @@ pub async fn redeem_code(
 
     tx.commit().await?;
 
+    let dedupe = format!("activated:redeem:{entitlement_id}");
+    crate::services::messages::notify_membership_activated(
+        &state.db,
+        auth.user_id,
+        &plan_code,
+        Some(ends_at),
+        "兑换码激活",
+        Some(&dedupe),
+    )
+    .await;
+
     Ok(Json(RedeemResponse {
         redeemed: true,
         plan_code,

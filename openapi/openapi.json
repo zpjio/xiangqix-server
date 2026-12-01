@@ -535,6 +535,79 @@
         ],
         "type": "object"
       },
+      "InboxListResponse": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/InboxMessageDto"
+            },
+            "type": "array"
+          },
+          "unreadCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "messages",
+          "unreadCount"
+        ],
+        "type": "object"
+      },
+      "InboxMessageDto": {
+        "properties": {
+          "actionLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actionTarget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actionType": {
+            "$ref": "#/components/schemas/MessageActionType"
+          },
+          "body": {
+            "type": "string"
+          },
+          "category": {
+            "$ref": "#/components/schemas/MessageCategory"
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "read": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/MessageSource"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "category",
+          "title",
+          "body",
+          "actionType",
+          "read",
+          "createdAt"
+        ],
+        "type": "object"
+      },
       "KvPayloadV1": {
         "description": "Namespaced key-value training progress payload (`entity_type = \"kv\"`).",
         "properties": {
@@ -568,6 +641,20 @@
         },
         "type": "object"
       },
+      "MarkMessagesReadRequest": {
+        "properties": {
+          "all": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MessageRef"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "MarkPaidResponse": {
         "description": "Response for `POST /v1/billing/orders/{order_id}/mark-paid`.",
         "properties": {
@@ -588,6 +675,47 @@
           "message"
         ],
         "type": "object"
+      },
+      "MessageActionType": {
+        "enum": [
+          "none",
+          "open_upgrade",
+          "open_url",
+          "open_sync"
+        ],
+        "type": "string"
+      },
+      "MessageCategory": {
+        "enum": [
+          "system",
+          "membership",
+          "promo",
+          "content"
+        ],
+        "type": "string"
+      },
+      "MessageRef": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/MessageSource"
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "type": "object"
+      },
+      "MessageSource": {
+        "enum": [
+          "direct",
+          "campaign"
+        ],
+        "type": "string"
       },
       "MetaFeatureFlags": {
         "description": "Remote feature switches exposed via `/v1/meta`.",
@@ -1607,6 +1735,19 @@
           "refreshToken",
           "expiresInSec",
           "tokenType"
+        ],
+        "type": "object"
+      },
+      "UnreadCountResponse": {
+        "properties": {
+          "unreadCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unreadCount"
         ],
         "type": "object"
       },
@@ -2873,6 +3014,150 @@
         },
         "tags": [
           "Entitlements"
+        ]
+      }
+    },
+    "/v1/messages": {
+      "get": {
+        "operationId": "list_messages",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxListResponse"
+                }
+              }
+            },
+            "description": "Inbox messages list with unread count"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Messages"
+        ]
+      }
+    },
+    "/v1/messages/read": {
+      "post": {
+        "operationId": "mark_read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkMessagesReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnreadCountResponse"
+                }
+              }
+            },
+            "description": "Updated unread count"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Messages"
+        ]
+      }
+    },
+    "/v1/messages/unread-count": {
+      "get": {
+        "operationId": "unread_count",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnreadCountResponse"
+                }
+              }
+            },
+            "description": "Unread inbox count"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Messages"
+        ]
+      }
+    },
+    "/v1/messages/{source}/{id}": {
+      "delete": {
+        "operationId": "delete_message",
+        "parameters": [
+          {
+            "description": "direct or campaign",
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Message deleted from user inbox"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Messages"
         ]
       }
     },
