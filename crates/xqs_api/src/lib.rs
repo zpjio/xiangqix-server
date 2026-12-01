@@ -232,6 +232,15 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::admin::admin_list_billing_orders),
         )
         .route(
+            "/v1/admin/billing/skus",
+            get(routes::admin::admin_list_billing_skus)
+                .post(routes::admin::admin_create_billing_sku),
+        )
+        .route(
+            "/v1/admin/billing/skus/{code}",
+            axum::routing::patch(routes::admin::admin_patch_billing_sku),
+        )
+        .route(
             "/v1/admin/content/packs",
             get(routes::admin::admin_list_content_packs)
                 .post(routes::admin::admin_create_content_pack),

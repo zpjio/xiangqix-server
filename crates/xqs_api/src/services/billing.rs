@@ -3,9 +3,9 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row};
 use uuid::Uuid;
 use xq_sync_proto::{
     BillingChannel, BillingOrderDto, BillingOrderStatus, CreateOrderRequest, MarkPaidResponse,
@@ -622,4 +622,444 @@ pub async fn admin_list_orders(
             }
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Admin SKU Pricing Management
+// ---------------------------------------------------------------------------
+
+const MAX_SKU_PRICE_CENTS: i32 = 10_000_000; // ¥100,000.00
+const MAX_SKU_DURATION_DAYS: i32 = 36_500;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBillingSkuDto {
+    pub code: String,
+    pub name: String,
+    pub description: String,
+    pub plan_code: String,
+    pub duration_days: Option<i32>,
+    pub price_cents: i32,
+    pub original_price_cents: Option<i32>,
+    pub badge: Option<String>,
+    pub recommended: bool,
+    pub sort_order: i32,
+    pub active: bool,
+    pub includes_link_auto_play: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBillingSkuInput {
+    pub code: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub plan_code: String,
+    pub duration_days: Option<i32>,
+    pub price_cents: i32,
+    pub original_price_cents: Option<i32>,
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBillingSkuInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub plan_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub duration_days: Option<Option<i32>>,
+    pub price_cents: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub original_price_cents: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub badge: Option<Option<String>>,
+    pub recommended: Option<bool>,
+    pub sort_order: Option<i32>,
+    pub active: Option<bool>,
+}
+
+pub fn validate_sku_code(raw: &str) -> Result<String, ApiError> {
+    let code = raw.trim().to_ascii_lowercase();
+    if code.len() < 3 || code.len() > 40 {
+        return Err(ApiError::bad_request(
+            "invalid_sku_code",
+            "套餐编码长度需在 3 ~ 40 个字符之间",
+        ));
+    }
+    if !code
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(ApiError::bad_request(
+            "invalid_sku_code",
+            "套餐编码仅支持小写字母、数字与下划线",
+        ));
+    }
+    Ok(code)
+}
+
+pub fn validate_sku_pricing(
+    price_cents: i32,
+    original_price_cents: Option<i32>,
+    duration_days: Option<i32>,
+) -> Result<(), ApiError> {
+    if !(1..=MAX_SKU_PRICE_CENTS).contains(&price_cents) {
+        return Err(ApiError::bad_request(
+            "invalid_price",
+            "售价需在 ¥0.01 ~ ¥100,000.00 之间",
+        ));
+    }
+    if let Some(orig) = original_price_cents {
+        if orig < price_cents || orig > MAX_SKU_PRICE_CENTS {
+            return Err(ApiError::bad_request(
+                "invalid_original_price",
+                "划线原价不可低于现价，且不可超过 ¥100,000.00",
+            ));
+        }
+    }
+    if let Some(days) = duration_days {
+        if !(1..=MAX_SKU_DURATION_DAYS).contains(&days) {
+            return Err(ApiError::bad_request(
+                "invalid_duration_days",
+                "有效天数需在 1 ~ 36500 天之间（终身版请留空）",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn row_to_admin_sku_dto(row: &sqlx::postgres::PgRow) -> AdminBillingSkuDto {
+    let updated_at: DateTime<Utc> = row.get("updated_at");
+    AdminBillingSkuDto {
+        code: row.get("code"),
+        name: row.get("name"),
+        description: row.get("description"),
+        plan_code: row.get("plan_code"),
+        duration_days: row.get("duration_days"),
+        price_cents: row.get("price_cents"),
+        original_price_cents: row.get("original_price_cents"),
+        badge: row.get("badge"),
+        recommended: row.get("recommended"),
+        sort_order: row.get("sort_order"),
+        active: row.get("active"),
+        includes_link_auto_play: row.get("includes_link_auto_play"),
+        updated_at: updated_at.timestamp_millis(),
+    }
+}
+
+pub async fn admin_list_skus(pool: &PgPool) -> Result<Vec<AdminBillingSkuDto>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          s.code,
+          s.name,
+          s.description,
+          s.plan_code,
+          s.duration_days,
+          s.price_cents,
+          s.original_price_cents,
+          s.badge,
+          s.recommended,
+          s.sort_order,
+          s.active,
+          COALESCE((p.features->>'link_auto_play')::boolean, false) AS includes_link_auto_play,
+          s.updated_at
+        FROM billing_skus s
+        JOIN plans p ON p.code = s.plan_code
+        ORDER BY s.sort_order ASC, s.code ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows.iter().map(row_to_admin_sku_dto).collect())
+}
+
+async fn ensure_paid_plan_exists(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    plan_code: &str,
+) -> Result<String, ApiError> {
+    let clean = plan_code.trim();
+    if clean.is_empty() || clean == "free" {
+        return Err(ApiError::bad_request(
+            "invalid_plan_code",
+            "套餐关联权益档位仅支持 member 或 member_yearly",
+        ));
+    }
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM plans WHERE code = $1 AND active = true")
+            .bind(clean)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if exists.is_none() {
+        return Err(ApiError::bad_request(
+            "invalid_plan_code",
+            format!("权益档位 '{clean}' 不存在或未启用"),
+        ));
+    }
+    Ok(clean.to_string())
+}
+
+pub async fn admin_create_sku(
+    pool: &PgPool,
+    req: CreateBillingSkuInput,
+) -> Result<AdminBillingSkuDto, ApiError> {
+    let code = validate_sku_code(&req.code)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 60 {
+        return Err(ApiError::bad_request(
+            "invalid_sku_name",
+            "套餐名称长度需在 1 ~ 60 个字符之间",
+        ));
+    }
+    let description = req.description.trim().chars().take(200).collect::<String>();
+    let badge = req
+        .badge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>());
+    validate_sku_pricing(req.price_cents, req.original_price_cents, req.duration_days)?;
+
+    let mut tx = pool.begin().await?;
+    let plan_code = ensure_paid_plan_exists(&mut tx, &req.plan_code).await?;
+
+    let dup: Option<i32> = sqlx::query_scalar("SELECT 1 FROM billing_skus WHERE code = $1")
+        .bind(&code)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if dup.is_some() {
+        return Err(ApiError::conflict(
+            "sku_already_exists",
+            format!("套餐编码 '{code}' 已存在"),
+        ));
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO billing_skus (
+          code, name, description, plan_code, duration_days,
+          price_cents, original_price_cents, badge, recommended, sort_order, active
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        "#,
+    )
+    .bind(&code)
+    .bind(&name)
+    .bind(&description)
+    .bind(&plan_code)
+    .bind(req.duration_days)
+    .bind(req.price_cents)
+    .bind(req.original_price_cents)
+    .bind(&badge)
+    .bind(req.recommended)
+    .bind(req.sort_order)
+    .bind(req.active)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT
+          s.code, s.name, s.description, s.plan_code, s.duration_days,
+          s.price_cents, s.original_price_cents, s.badge, s.recommended,
+          s.sort_order, s.active,
+          COALESCE((p.features->>'link_auto_play')::boolean, false) AS includes_link_auto_play,
+          s.updated_at
+        FROM billing_skus s
+        JOIN plans p ON p.code = s.plan_code
+        WHERE s.code = $1
+        "#,
+    )
+    .bind(&code)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row_to_admin_sku_dto(&row))
+}
+
+pub async fn admin_update_sku(
+    pool: &PgPool,
+    raw_code: &str,
+    req: UpdateBillingSkuInput,
+) -> Result<(AdminBillingSkuDto, AdminBillingSkuDto), ApiError> {
+    let code = raw_code.trim();
+    let mut tx = pool.begin().await?;
+
+    let before_row = sqlx::query(
+        r#"
+        SELECT
+          s.code, s.name, s.description, s.plan_code, s.duration_days,
+          s.price_cents, s.original_price_cents, s.badge, s.recommended,
+          s.sort_order, s.active,
+          COALESCE((p.features->>'link_auto_play')::boolean, false) AS includes_link_auto_play,
+          s.updated_at
+        FROM billing_skus s
+        JOIN plans p ON p.code = s.plan_code
+        WHERE s.code = $1
+        FOR UPDATE OF s
+        "#,
+    )
+    .bind(code)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("sku_not_found", format!("套餐 '{code}' 不存在")))?;
+
+    let before = row_to_admin_sku_dto(&before_row);
+
+    let next_name = match req.name {
+        Some(n) => {
+            let trimmed = n.trim().to_string();
+            if trimmed.is_empty() || trimmed.len() > 60 {
+                return Err(ApiError::bad_request(
+                    "invalid_sku_name",
+                    "套餐名称长度需在 1 ~ 60 个字符之间",
+                ));
+            }
+            trimmed
+        }
+        None => before.name.clone(),
+    };
+
+    let next_description = match req.description {
+        Some(d) => d.trim().chars().take(200).collect::<String>(),
+        None => before.description.clone(),
+    };
+
+    let next_plan_code = match req.plan_code {
+        Some(p) => ensure_paid_plan_exists(&mut tx, &p).await?,
+        None => before.plan_code.clone(),
+    };
+
+    let next_duration_days = match req.duration_days {
+        Some(d) => d,
+        None => before.duration_days,
+    };
+
+    let next_price_cents = req.price_cents.unwrap_or(before.price_cents);
+    let next_original_price_cents = match req.original_price_cents {
+        Some(orig) => orig,
+        None => before.original_price_cents,
+    };
+
+    validate_sku_pricing(
+        next_price_cents,
+        next_original_price_cents,
+        next_duration_days,
+    )?;
+
+    let next_badge = match req.badge {
+        Some(b) => b
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(32).collect::<String>()),
+        None => before.badge.clone(),
+    };
+
+    let next_recommended = req.recommended.unwrap_or(before.recommended);
+    let next_sort_order = req.sort_order.unwrap_or(before.sort_order);
+    let next_active = req.active.unwrap_or(before.active);
+
+    sqlx::query(
+        r#"
+        UPDATE billing_skus
+        SET name = $2,
+            description = $3,
+            plan_code = $4,
+            duration_days = $5,
+            price_cents = $6,
+            original_price_cents = $7,
+            badge = $8,
+            recommended = $9,
+            sort_order = $10,
+            active = $11,
+            updated_at = now()
+        WHERE code = $1
+        "#,
+    )
+    .bind(code)
+    .bind(&next_name)
+    .bind(&next_description)
+    .bind(&next_plan_code)
+    .bind(next_duration_days)
+    .bind(next_price_cents)
+    .bind(next_original_price_cents)
+    .bind(&next_badge)
+    .bind(next_recommended)
+    .bind(next_sort_order)
+    .bind(next_active)
+    .execute(&mut *tx)
+    .await?;
+
+    let after_row = sqlx::query(
+        r#"
+        SELECT
+          s.code, s.name, s.description, s.plan_code, s.duration_days,
+          s.price_cents, s.original_price_cents, s.badge, s.recommended,
+          s.sort_order, s.active,
+          COALESCE((p.features->>'link_auto_play')::boolean, false) AS includes_link_auto_play,
+          s.updated_at
+        FROM billing_skus s
+        JOIN plans p ON p.code = s.plan_code
+        WHERE s.code = $1
+        "#,
+    )
+    .bind(code)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let after = row_to_admin_sku_dto(&after_row);
+    tx.commit().await?;
+    Ok((before, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_sku_code_enforces_pattern() {
+        assert_eq!(
+            validate_sku_code("Pro_Annual_2026").unwrap(),
+            "pro_annual_2026"
+        );
+        assert!(validate_sku_code("ab").is_err());
+        assert!(validate_sku_code("bad-code!").is_err());
+    }
+
+    #[test]
+    fn validate_sku_pricing_enforces_bounds_and_original_price() {
+        // Allows ¥0.01 live testing price.
+        assert!(validate_sku_pricing(1, None, Some(31)).is_ok());
+        assert!(validate_sku_pricing(4400, Some(8800), None).is_ok());
+        // Rejects zero/negative prices and original < price.
+        assert!(validate_sku_pricing(0, None, Some(31)).is_err());
+        assert!(validate_sku_pricing(-100, None, Some(31)).is_err());
+        assert!(validate_sku_pricing(5000, Some(4000), Some(31)).is_err());
+        // Rejects out-of-range duration.
+        assert!(validate_sku_pricing(1000, None, Some(0)).is_err());
+    }
 }

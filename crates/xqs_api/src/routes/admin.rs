@@ -3102,3 +3102,75 @@ pub async fn admin_list_billing_orders(
     .await?;
     Ok(Json(json!({ "orders": orders })))
 }
+
+pub async fn admin_list_billing_skus(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let skus = crate::services::billing::admin_list_skus(&state.db).await?;
+    Ok(Json(json!({ "skus": skus })))
+}
+
+pub async fn admin_create_billing_sku(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::services::billing::CreateBillingSkuInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let sku = crate::services::billing::admin_create_sku(&state.db, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "billing.sku_created",
+        &ip,
+        json!({
+            "code": sku.code,
+            "name": sku.name,
+            "planCode": sku.plan_code,
+            "priceCents": sku.price_cents,
+            "originalPriceCents": sku.original_price_cents,
+            "durationDays": sku.duration_days,
+            "active": sku.active,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "sku": sku })))
+}
+
+pub async fn admin_patch_billing_sku(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+    Json(req): Json<crate::services::billing::UpdateBillingSkuInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let (before, after) = crate::services::billing::admin_update_sku(&state.db, &code, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "billing.sku_updated",
+        &ip,
+        json!({
+            "code": after.code,
+            "before": {
+                "priceCents": before.price_cents,
+                "originalPriceCents": before.original_price_cents,
+                "planCode": before.plan_code,
+                "durationDays": before.duration_days,
+                "active": before.active,
+            },
+            "after": {
+                "priceCents": after.price_cents,
+                "originalPriceCents": after.original_price_cents,
+                "planCode": after.plan_code,
+                "durationDays": after.duration_days,
+                "active": after.active,
+            },
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "sku": after })))
+}
