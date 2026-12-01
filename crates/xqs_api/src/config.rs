@@ -27,6 +27,11 @@ pub struct Config {
     pub smtp_user: Option<String>,
     pub smtp_pass: Option<String>,
     pub smtp_from: Option<String>,
+    pub dolopay_base_url: Option<String>,
+    pub dolopay_app_id: Option<String>,
+    pub dolopay_app_secret: Option<String>,
+    pub dolopay_notify_url: Option<String>,
+    pub dolopay_return_url: Option<String>,
     pub admin_token: Option<String>,
     pub admin_access_mode: String,
     pub admin_session_ttl_sec: u64,
@@ -66,6 +71,11 @@ impl Default for Config {
             smtp_user: None,
             smtp_pass: None,
             smtp_from: None,
+            dolopay_base_url: None,
+            dolopay_app_id: None,
+            dolopay_app_secret: None,
+            dolopay_notify_url: None,
+            dolopay_return_url: None,
             admin_token: None,
             admin_access_mode: "public".to_string(),
             admin_session_ttl_sec: 7200,
@@ -153,6 +163,12 @@ impl Config {
         cfg.smtp_pass = env_non_empty("XQS_SMTP_PASS");
         cfg.smtp_from = env_non_empty("XQS_SMTP_FROM");
 
+        cfg.dolopay_base_url = env_non_empty("XQS_DOLOPAY_BASE_URL");
+        cfg.dolopay_app_id = env_non_empty("XQS_DOLOPAY_APP_ID");
+        cfg.dolopay_app_secret = env_non_empty("XQS_DOLOPAY_APP_SECRET");
+        cfg.dolopay_notify_url = env_non_empty("XQS_DOLOPAY_NOTIFY_URL");
+        cfg.dolopay_return_url = env_non_empty("XQS_DOLOPAY_RETURN_URL");
+
         cfg.admin_token = env_non_empty("XQS_ADMIN_TOKEN");
         if let Some(mode) = env_non_empty("XQS_ADMIN_ACCESS_MODE") {
             let lower = mode.to_ascii_lowercase();
@@ -179,6 +195,10 @@ impl Config {
             && cfg.smtp_pass.is_some()
             && cfg.smtp_from.is_some();
 
+        let dolopay_configured = cfg.dolopay_base_url.is_some()
+            && cfg.dolopay_app_id.is_some()
+            && cfg.dolopay_app_secret.is_some();
+
         cfg.features = MetaFeatureFlags {
             sync_enabled: env_bool("XQS_FLAG_SYNC_ENABLED", true),
             weapp_login_enabled: env_bool(
@@ -203,6 +223,7 @@ impl Config {
             cloud_books_enabled: env_bool("XQS_FLAG_CLOUD_BOOKS_ENABLED", false),
             vision_enabled: env_bool("XQS_FLAG_VISION_ENABLED", false),
             login_nudges_enabled: env_bool("XQS_FLAG_LOGIN_NUDGES_ENABLED", false),
+            billing_enabled: env_bool("XQS_FLAG_BILLING_ENABLED", dolopay_configured),
         };
 
         if let Some(v) = env_non_empty("XQS_MIN_DESKTOP_VERSION") {

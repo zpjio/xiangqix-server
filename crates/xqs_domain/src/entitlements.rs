@@ -34,6 +34,8 @@ pub struct PlanFeatures {
     pub cloud_book_channel: BookChannel,
     pub vision_daily: u32,
     pub snapshot_days: u32,
+    #[serde(default)]
+    pub link_auto_play: bool,
 }
 
 impl Default for PlanFeatures {
@@ -45,6 +47,7 @@ impl Default for PlanFeatures {
             cloud_book_channel: BookChannel::Base,
             vision_daily: 5,
             snapshot_days: 0,
+            link_auto_play: false,
         }
     }
 }
@@ -58,6 +61,7 @@ impl From<&PlanFeatures> for PlanFeaturesDto {
             cloud_book_channel: value.cloud_book_channel.as_str().to_string(),
             vision_daily: value.vision_daily,
             snapshot_days: value.snapshot_days,
+            link_auto_play: value.link_auto_play,
         }
     }
 }
@@ -150,7 +154,11 @@ pub fn compute_effective_entitlement(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "免费账号".to_string());
 
-    let mut best_rank: (u32, u32) = (features.max_synced_games, features.max_devices);
+    let mut best_rank: (bool, u32, u32) = (
+        features.link_auto_play,
+        features.max_synced_games,
+        features.max_devices,
+    );
     let mut has_paid_grant = false;
     let mut has_lifetime_paid_grant = false;
     let mut latest_paid_end: Option<DateTime<Utc>> = None;
@@ -178,10 +186,15 @@ pub fn compute_effective_entitlement(
             .max(plan.features.cloud_book_channel);
         features.vision_daily = features.vision_daily.max(plan.features.vision_daily);
         features.snapshot_days = features.snapshot_days.max(plan.features.snapshot_days);
+        features.link_auto_play |= plan.features.link_auto_play;
 
         if plan.code != "free" {
             has_paid_grant = true;
-            let rank = (plan.features.max_synced_games, plan.features.max_devices);
+            let rank = (
+                plan.features.link_auto_play,
+                plan.features.max_synced_games,
+                plan.features.max_devices,
+            );
             if rank >= best_rank {
                 best_rank = rank;
                 display_code = plan.code.clone();
@@ -268,14 +281,29 @@ mod tests {
             },
             Plan {
                 code: "member".to_string(),
-                name: "象棋X 会员".to_string(),
+                name: "象棋X Pro".to_string(),
                 features: PlanFeatures {
-                    max_synced_games: 20_000,
-                    max_devices: 10,
+                    max_synced_games: 5_000,
+                    max_devices: 5,
                     sync_review: true,
                     cloud_book_channel: BookChannel::Pro,
                     vision_daily: 100,
                     snapshot_days: 30,
+                    link_auto_play: false,
+                },
+                active: true,
+            },
+            Plan {
+                code: "member_yearly".to_string(),
+                name: "象棋X Pro 年卡/终身".to_string(),
+                features: PlanFeatures {
+                    max_synced_games: 5_000,
+                    max_devices: 5,
+                    sync_review: true,
+                    cloud_book_channel: BookChannel::Pro,
+                    vision_daily: 100,
+                    snapshot_days: 30,
+                    link_auto_play: true,
                 },
                 active: true,
             },
@@ -314,11 +342,33 @@ mod tests {
         };
         let eff = compute_effective_entitlement(&default_plans(), &[g1, g2.clone()], now);
         assert_eq!(eff.plan_code, "member");
-        assert_eq!(eff.features.max_synced_games, 20_000);
-        assert_eq!(eff.features.max_devices, 10);
+        assert_eq!(eff.features.max_synced_games, 5_000);
+        assert_eq!(eff.features.max_devices, 5);
         assert!(eff.features.sync_review);
+        assert!(!eff.features.link_auto_play);
         assert_eq!(eff.features.cloud_book_channel, BookChannel::Pro);
         assert_eq!(eff.expires_at, g2.ends_at);
+    }
+
+    #[test]
+    fn yearly_grant_unlocks_link_auto_play_and_outranks_monthly() {
+        let now = Utc::now();
+        let monthly = EntitlementGrant {
+            plan_code: "member".to_string(),
+            starts_at: now - Duration::days(1),
+            ends_at: Some(now + Duration::days(30)),
+        };
+        let yearly = EntitlementGrant {
+            plan_code: "member_yearly".to_string(),
+            starts_at: now - Duration::hours(1),
+            ends_at: Some(now + Duration::days(366)),
+        };
+        let eff = compute_effective_entitlement(&default_plans(), &[monthly, yearly.clone()], now);
+        assert_eq!(eff.plan_code, "member_yearly");
+        assert!(eff.features.link_auto_play);
+        assert_eq!(eff.features.max_synced_games, 5_000);
+        assert_eq!(eff.features.max_devices, 5);
+        assert_eq!(eff.expires_at, yearly.ends_at);
     }
 
     #[test]

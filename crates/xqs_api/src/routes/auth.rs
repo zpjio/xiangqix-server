@@ -11,10 +11,10 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
 use xq_sync_proto::{
-    AuthResponse, EmailBindRequest, EmailSendRequest, EmailVerifyRequest, LogoutRequest, OtpSendResponse,
-    ProblemDetails, QrTicketConfirmRequest, QrTicketCreateRequest, QrTicketCreateResponse,
-    QrTicketPollResponse, QrTicketPreviewResponse, RefreshRequest, SmsSendRequest,
-    SmsVerifyRequest, TokenPair, UserProfile, WeappLoginRequest,
+    AuthResponse, EmailBindRequest, EmailSendRequest, EmailVerifyRequest, LogoutRequest,
+    OtpSendResponse, ProblemDetails, QrTicketConfirmRequest, QrTicketCreateRequest,
+    QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse, RefreshRequest,
+    SmsSendRequest, SmsVerifyRequest, TokenPair, UserProfile, WeappLoginRequest,
 };
 
 use crate::error::ApiError;

@@ -361,7 +361,7 @@ pub async fn get_overview(
         r#"
         SELECT COUNT(DISTINCT user_id)::bigint
         FROM entitlements
-        WHERE plan_code = 'member' AND (ends_at IS NULL OR ends_at > $1)
+        WHERE plan_code <> 'free' AND (ends_at IS NULL OR ends_at > $1)
         "#,
     )
     .bind(now)
@@ -535,7 +535,7 @@ pub async fn list_users(
           AND ($3::text IS NULL OR (
                CASE WHEN EXISTS (
                    SELECT 1 FROM entitlements e
-                   WHERE e.user_id = u.id AND e.plan_code = 'member' AND (e.ends_at IS NULL OR e.ends_at > $4)
+                   WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
                ) THEN 'member' ELSE 'free' END
           ) = $3)
         "#,
@@ -556,15 +556,26 @@ pub async fn list_users(
             u.sync_seq,
             u.created_at,
             u.updated_at,
-            (
-                SELECT MAX(e.ends_at)
-                FROM entitlements e
-                WHERE e.user_id = u.id AND e.plan_code = 'member' AND (e.ends_at IS NULL OR e.ends_at > $4)
-            ) AS member_expires_at,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at IS NULL
+                ) THEN NULL
+                ELSE (
+                    SELECT MAX(e.ends_at)
+                    FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at > $4
+                )
+            END AS member_expires_at,
             EXISTS (
                 SELECT 1
                 FROM entitlements e
-                WHERE e.user_id = u.id AND e.plan_code = 'member' AND (e.ends_at IS NULL OR e.ends_at > $4)
+                WHERE e.user_id = u.id AND e.plan_code = 'member_yearly' AND (e.ends_at IS NULL OR e.ends_at > $4)
+            ) AS is_yearly_member,
+            EXISTS (
+                SELECT 1
+                FROM entitlements e
+                WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
             ) AS is_member,
             (
                 SELECT COUNT(*)::bigint
@@ -588,7 +599,7 @@ pub async fn list_users(
           AND ($3::text IS NULL OR (
                CASE WHEN EXISTS (
                    SELECT 1 FROM entitlements e
-                   WHERE e.user_id = u.id AND e.plan_code = 'member' AND (e.ends_at IS NULL OR e.ends_at > $4)
+                   WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
                ) THEN 'member' ELSE 'free' END
           ) = $3)
         ORDER BY u.created_at DESC
@@ -607,6 +618,7 @@ pub async fn list_users(
     let mut users = Vec::with_capacity(rows.len());
     for row in rows {
         let uid: Uuid = row.get("id");
+        let is_yearly_member: bool = row.get("is_yearly_member");
         let is_member: bool = row.get("is_member");
         let member_expires_at: Option<DateTime<Utc>> = row.get("member_expires_at");
         let created_at: DateTime<Utc> = row.get("created_at");
@@ -638,7 +650,9 @@ pub async fn list_users(
             sync_seq: row.get("sync_seq"),
             created_at: created_at.timestamp_millis(),
             updated_at: updated_at.timestamp_millis(),
-            plan_code: if is_member {
+            plan_code: if is_yearly_member {
+                "member_yearly".to_string()
+            } else if is_member {
                 "member".to_string()
             } else {
                 "free".to_string()
@@ -3065,4 +3079,26 @@ pub async fn admin_delete_puzzle_pool(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBillingOrdersQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn admin_list_billing_orders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminBillingOrdersQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let orders = crate::services::billing::admin_list_orders(
+        &state.db,
+        query.status.as_deref(),
+        query.limit.unwrap_or(100),
+    )
+    .await?;
+    Ok(Json(json!({ "orders": orders })))
 }

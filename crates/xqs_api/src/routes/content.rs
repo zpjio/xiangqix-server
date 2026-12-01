@@ -256,7 +256,7 @@ fn today_utc8_date() -> NaiveDate {
 
 async fn is_user_active_member(state: &AppState, user_id: Uuid) -> Result<bool, ApiError> {
     let eff = load_effective_entitlement_pool(&state.db, user_id, Utc::now()).await?;
-    Ok(eff.plan_code == "member")
+    Ok(eff.plan_code != "free")
 }
 
 #[derive(Deserialize)]

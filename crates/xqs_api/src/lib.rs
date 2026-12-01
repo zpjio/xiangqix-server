@@ -31,6 +31,7 @@ use tower_http::trace::TraceLayer;
 pub use config::Config;
 use ephemeral::build_ephemeral_store;
 use jwt::JwtKeys;
+use providers::dolopay::DoloPayClient;
 use providers::email::EmailSender;
 use providers::wechat::WechatClient;
 pub use state::AppState;
@@ -76,6 +77,13 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         config.smtp_from.clone(),
         config.allow_dev_auth,
     );
+    let dolopay = DoloPayClient::new(
+        config.dolopay_base_url.clone(),
+        config.dolopay_app_id.clone(),
+        config.dolopay_app_secret.clone(),
+        config.dolopay_notify_url.clone(),
+        config.dolopay_return_url.clone(),
+    );
     let (qr_notify, _) = broadcast::channel(256);
 
     let state = AppState {
@@ -85,6 +93,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         jwt: Arc::new(jwt),
         wechat: Arc::new(wechat),
         email: Arc::new(email),
+        dolopay: Arc::new(dolopay),
         qr_notify,
         openapi_json: openapi::openapi_value(),
     };
@@ -135,6 +144,27 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::account::get_entitlements),
         )
         .route("/v1/redeem", post(routes::account::redeem_code))
+        .route("/v1/billing/skus", get(routes::billing::list_skus))
+        .route(
+            "/v1/billing/qrcode/{channel}",
+            get(routes::billing::proxy_qrcode),
+        )
+        .route(
+            "/v1/billing/orders",
+            get(routes::billing::list_my_orders).post(routes::billing::create_order),
+        )
+        .route(
+            "/v1/billing/orders/{order_id}",
+            get(routes::billing::get_order),
+        )
+        .route(
+            "/v1/billing/orders/{order_id}/mark-paid",
+            post(routes::billing::mark_paid),
+        )
+        .route(
+            "/v1/webhooks/dolopay",
+            post(routes::billing::dolopay_webhook),
+        )
         .route("/v1/sync/push", post(routes::sync::push_mutations))
         .route("/v1/sync/pull", get(routes::sync::pull_records))
         .route(
@@ -197,6 +227,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::admin::get_sync_record_detail).delete(routes::admin::delete_sync_record),
         )
         .route("/v1/admin/audit-logs", get(routes::admin::list_audit_logs))
+        .route(
+            "/v1/admin/billing/orders",
+            get(routes::admin::admin_list_billing_orders),
+        )
         .route(
             "/v1/admin/content/packs",
             get(routes::admin::admin_list_content_packs)

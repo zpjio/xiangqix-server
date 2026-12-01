@@ -22,6 +22,153 @@
         ],
         "type": "object"
       },
+      "BillingChannel": {
+        "description": "Supported personal QR / payment channels.",
+        "enum": [
+          "alipay",
+          "wechat"
+        ],
+        "type": "string"
+      },
+      "BillingOrderDto": {
+        "description": "Order snapshot returned by `POST /v1/billing/orders` and `GET /v1/billing/orders/{order_id}`.",
+        "properties": {
+          "amountCents": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "amountYuan": {
+            "type": "string"
+          },
+          "cashierUrl": {
+            "description": "Fallback external DoloPay cashier URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channel": {
+            "$ref": "#/components/schemas/BillingChannel"
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "durationDays": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "orderId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "outTradeNo": {
+            "type": "string"
+          },
+          "paidAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "planCode": {
+            "type": "string"
+          },
+          "qrImageUrl": {
+            "description": "Server-proxied personal QR code image path (e.g. `/v1/billing/qrcode/alipay`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remarkCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skuCode": {
+            "type": "string"
+          },
+          "skuName": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BillingOrderStatus"
+          }
+        },
+        "required": [
+          "orderId",
+          "outTradeNo",
+          "skuCode",
+          "skuName",
+          "planCode",
+          "amountCents",
+          "amountYuan",
+          "channel",
+          "status",
+          "expiresAt",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "BillingOrderStatus": {
+        "description": "Lifecycle state of a billing order.",
+        "enum": [
+          "pending",
+          "awaiting_approval",
+          "paid",
+          "expired",
+          "rejected",
+          "refunded"
+        ],
+        "type": "string"
+      },
+      "BillingOrdersListResponse": {
+        "description": "Response for `GET /v1/billing/orders`.",
+        "properties": {
+          "orders": {
+            "items": {
+              "$ref": "#/components/schemas/BillingOrderDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "orders"
+        ],
+        "type": "object"
+      },
+      "BillingSkusResponse": {
+        "description": "Catalog response for `GET /v1/billing/skus`.",
+        "properties": {
+          "channels": {
+            "items": {
+              "$ref": "#/components/schemas/BillingChannel"
+            },
+            "type": "array"
+          },
+          "skus": {
+            "items": {
+              "$ref": "#/components/schemas/SkuDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "skus",
+          "channels"
+        ],
+        "type": "object"
+      },
       "BookmarkPayloadV1": {
         "description": "Bookmark payload (`entity_type = \"bookmark\"`).",
         "properties": {
@@ -58,6 +205,28 @@
           "entityType",
           "targetRef",
           "createdAt"
+        ],
+        "type": "object"
+      },
+      "CreateOrderRequest": {
+        "description": "Request body for `POST /v1/billing/orders`.",
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/BillingChannel"
+          },
+          "returnUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skuCode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "skuCode",
+          "channel"
         ],
         "type": "object"
       },
@@ -399,9 +568,34 @@
         },
         "type": "object"
       },
+      "MarkPaidResponse": {
+        "description": "Response for `POST /v1/billing/orders/{order_id}/mark-paid`.",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "orderId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BillingOrderStatus"
+          }
+        },
+        "required": [
+          "orderId",
+          "status",
+          "message"
+        ],
+        "type": "object"
+      },
       "MetaFeatureFlags": {
         "description": "Remote feature switches exposed via `/v1/meta`.",
         "properties": {
+          "billingEnabled": {
+            "description": "Enables self-service QR billing/renewal endpoints & UI (never shown inside WeChat Mini Program).",
+            "type": "boolean"
+          },
           "cloudBooksEnabled": {
             "type": "boolean"
           },
@@ -769,6 +963,10 @@
         "properties": {
           "cloudBookChannel": {
             "type": "string"
+          },
+          "linkAutoPlay": {
+            "description": "Unlocks desktop Link automatic move execution (`auto_play`); yearly & lifetime tiers only.",
+            "type": "boolean"
           },
           "maxDevices": {
             "format": "int32",
@@ -1168,6 +1366,62 @@
         "required": [
           "refreshToken",
           "deviceId"
+        ],
+        "type": "object"
+      },
+      "SkuDto": {
+        "description": "Purchasable membership SKU returned by `GET /v1/billing/skus`.",
+        "properties": {
+          "badge": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "durationDays": {
+            "description": "`None` means lifetime entitlement (`ends_at IS NULL`).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "includesLinkAutoPlay": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "originalPriceCents": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "planCode": {
+            "type": "string"
+          },
+          "priceCents": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "recommended": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "description",
+          "planCode",
+          "priceCents"
         ],
         "type": "object"
       },
@@ -2144,6 +2398,228 @@
         },
         "tags": [
           "Auth"
+        ]
+      }
+    },
+    "/v1/billing/orders": {
+      "get": {
+        "operationId": "list_my_orders",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingOrdersListResponse"
+                }
+              }
+            },
+            "description": "Recent billing orders for the authenticated user"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Billing"
+        ]
+      },
+      "post": {
+        "operationId": "create_order",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingOrderDto"
+                }
+              }
+            },
+            "description": "Billing order created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid SKU or channel"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Billing disabled"
+          }
+        },
+        "tags": [
+          "Billing"
+        ]
+      }
+    },
+    "/v1/billing/orders/{order_id}": {
+      "get": {
+        "operationId": "get_order",
+        "parameters": [
+          {
+            "description": "Billing order UUID",
+            "in": "path",
+            "name": "order_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingOrderDto"
+                }
+              }
+            },
+            "description": "Current order state for polling"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Order not found"
+          }
+        },
+        "tags": [
+          "Billing"
+        ]
+      }
+    },
+    "/v1/billing/orders/{order_id}/mark-paid": {
+      "post": {
+        "operationId": "mark_paid",
+        "parameters": [
+          {
+            "description": "Billing order UUID",
+            "in": "path",
+            "name": "order_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkPaidResponse"
+                }
+              }
+            },
+            "description": "Admin notification dispatched"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Order closed or expired"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Cooldown active"
+          }
+        },
+        "tags": [
+          "Billing"
+        ]
+      }
+    },
+    "/v1/billing/skus": {
+      "get": {
+        "operationId": "list_skus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingSkusResponse"
+                }
+              }
+            },
+            "description": "Active membership SKUs and supported payment channels"
+          }
+        },
+        "tags": [
+          "Billing"
         ]
       }
     },

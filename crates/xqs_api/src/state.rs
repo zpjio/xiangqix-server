@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::ephemeral::EphemeralStore;
 use crate::jwt::JwtKeys;
+use crate::providers::dolopay::DoloPayClient;
 use crate::providers::email::EmailSender;
 use crate::providers::wechat::WechatClient;
 
@@ -20,6 +21,7 @@ pub struct AppState {
     pub jwt: Arc<JwtKeys>,
     pub wechat: Arc<WechatClient>,
     pub email: Arc<EmailSender>,
+    pub dolopay: Arc<DoloPayClient>,
     pub qr_notify: broadcast::Sender<Uuid>,
     pub openapi_json: serde_json::Value,
 }
