@@ -1,19 +1,32 @@
+use std::sync::Arc;
+
 use axum::body::{to_bytes, Body};
 use axum::http::{
-    header::{AUTHORIZATION, CONTENT_TYPE},
+    header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONTENT_TYPE,
+        ORIGIN,
+    },
     Method, Request, StatusCode,
 };
 use serde_json::{json, Value};
 use sqlx::Row;
+use tokio::sync::broadcast;
 use tower::ServiceExt;
 use uuid::Uuid;
 use xq_sync_proto::{
-    AuthResponse, DevicesResponse, EntitlementsResponse, HealthResponse, MetaResponse,
-    MutationStatus, ProblemDetails, PullResponse, PushResponse, QrTicketCreateResponse,
-    QrTicketPollResponse, QrTicketPreviewResponse, QrTicketStatus, SyncRecord, TokenPair,
-    UserProfile,
+    AuthResponse, DevicesResponse, EmailVerifyRequest, EntitlementsResponse, HealthResponse,
+    MetaResponse, MutationStatus, OtpSendResponse, Platform, ProblemDetails, PullResponse,
+    PushResponse, QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse,
+    QrTicketStatus, SyncRecord, TokenPair, UserProfile,
 };
-use xqs_api::{build_app, lazy_pg_pool, run_migrations, Config};
+use xqs_api::ephemeral::{EphemeralStore, MemoryStore};
+use xqs_api::jwt::{sha256_hex, JwtKeys};
+use xqs_api::providers::dolopay::DoloPayClient;
+use xqs_api::providers::email::EmailSender;
+use xqs_api::providers::wechat::WechatClient;
+use xqs_api::routes::account::DeleteAccountResponse;
+use xqs_api::{build_app, build_router, lazy_pg_pool, openapi, run_migrations, AppState, Config};
 
 struct AdminDistFixture {
     _dir: tempfile::TempDir,
@@ -170,6 +183,7 @@ async fn openapi_json_contains_all_contract_paths() {
         "/readyz",
         "/v1/meta",
         "/v1/auth/weapp/login",
+        "/v1/auth/device-evict-login",
         "/v1/auth/qr/tickets",
         "/v1/auth/qr/tickets/{id}",
         "/v1/auth/qr/tickets/{id}/preview",
@@ -190,6 +204,21 @@ async fn openapi_json_contains_all_contract_paths() {
     ] {
         assert!(paths.contains_key(expected), "missing path {expected}");
     }
+    assert!(
+        paths["/v1/me"].get("delete").is_some(),
+        "missing DELETE /v1/me"
+    );
+    let schemas = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas");
+    let del_props = schemas
+        .get("DeleteAccountResponse")
+        .and_then(|v| v.get("properties"))
+        .and_then(Value::as_object)
+        .expect("DeleteAccountResponse properties");
+    assert!(del_props.contains_key("deleted"));
+    assert!(del_props.contains_key("deletedAt"));
 }
 
 #[tokio::test]
@@ -1331,6 +1360,563 @@ async fn e2e_content_packs_and_daily_puzzle_lifecycle() {
     let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
         .bind(free_auth.user.user_id)
         .bind(mem_auth.user.user_id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+async fn cors_allows_capacitor_harmony_h5_and_local_dev_origins() {
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+
+    for origin in [
+        "capacitor://localhost",
+        "https://localhost",
+        "https://appassets.xiangqix.local",
+        "https://xiangqix.com",
+        "https://www.xiangqix.com",
+        "https://m.xiangqix.com",
+        "http://localhost:10086",
+    ] {
+        // Preflight OPTIONS for DELETE /v1/me with Authorization + Content-Type
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/me")
+            .header(ORIGIN, origin)
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+            .header(
+                ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization, content-type",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(preflight).await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "preflight failed for {origin}"
+        );
+        assert_eq!(
+            res.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin),
+            "unexpected Allow-Origin for {origin}"
+        );
+        let allow_methods = res
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        for m in ["GET", "POST", "PATCH", "DELETE", "OPTIONS"] {
+            assert!(
+                allow_methods.contains(m),
+                "Allow-Methods '{allow_methods}' missing {m} for {origin}"
+            );
+        }
+        let allow_headers = res
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(
+            allow_headers.contains("authorization") && allow_headers.contains("content-type"),
+            "Allow-Headers '{allow_headers}' missing authorization/content-type for {origin}"
+        );
+
+        // Actual GET /v1/meta request
+        let actual = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/meta")
+            .header(ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let actual_res = app.clone().oneshot(actual).await.unwrap();
+        assert_eq!(actual_res.status(), StatusCode::OK);
+        assert_eq!(
+            actual_res
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+    }
+
+    // Disallowed origin must not receive Access-Control-Allow-Origin
+    let evil = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/me")
+        .header(ORIGIN, "https://evil.example.com")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+        .body(Body::empty())
+        .unwrap();
+    let evil_res = app.clone().oneshot(evil).await.unwrap();
+    assert!(evil_res
+        .headers()
+        .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // cors_allow_any = true takes precedence over default cors_origins list
+    let mut any_cfg = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    any_cfg.cors_allow_any = true;
+    let any_app = build_app(any_cfg).unwrap();
+    let any_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/meta")
+        .header(ORIGIN, "https://any.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let any_res = any_app.oneshot(any_req).await.unwrap();
+    assert_eq!(
+        any_res
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+}
+
+#[tokio::test]
+async fn email_verify_deserializes_all_platforms_and_email_send_allows_unbound_login() {
+    for (plat_str, expected) in [
+        ("ios", Platform::Ios),
+        ("android", Platform::Android),
+        ("h5", Platform::H5),
+        ("desktop-mac", Platform::DesktopMac),
+        ("desktop-win", Platform::DesktopWin),
+        ("desktop-linux", Platform::DesktopLinux),
+    ] {
+        let payload = json!({
+            "email": "user@example.com",
+            "code": "123456",
+            "deviceId": "ios_device_001",
+            "deviceName": "iPhone · 象棋X App",
+            "platform": plat_str,
+            "appVersion": "1.0.0",
+            "agreedLegalVersion": "2026-11"
+        });
+        let parsed: EmailVerifyRequest = serde_json::from_value(payload).unwrap();
+        assert_eq!(parsed.platform, expected);
+        assert_eq!(parsed.agreed_legal_version.as_deref(), Some("2026-11"));
+    }
+
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", true)).unwrap();
+    let (st_send, _, body_send) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/send",
+        None,
+        Some(json!({
+            "email": "fresh-unbound@example.com",
+            "purpose": "login"
+        })),
+    )
+    .await;
+    assert_eq!(st_send, StatusCode::OK);
+    let sent: OtpSendResponse = serde_json::from_slice(&body_send).unwrap();
+    assert!(sent.sent);
+    assert_eq!(sent.cooldown_sec, 60);
+    assert_eq!(sent.expires_in_sec, 600);
+}
+
+#[tokio::test]
+async fn delete_me_requires_bearer_token_without_body() {
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+
+    let (st_missing, _, body_missing) = send_json(&app, Method::DELETE, "/v1/me", None, None).await;
+    assert_eq!(st_missing, StatusCode::UNAUTHORIZED);
+    let p_missing: ProblemDetails = serde_json::from_slice(&body_missing).unwrap();
+    assert_eq!(p_missing.code, "missing_token");
+
+    let (st_invalid, _, body_invalid) =
+        send_json(&app, Method::DELETE, "/v1/me", Some("not-a-jwt"), None).await;
+    assert_eq!(st_invalid, StatusCode::UNAUTHORIZED);
+    let p_invalid: ProblemDetails = serde_json::from_slice(&body_invalid).unwrap();
+    assert_eq!(p_invalid.code, "invalid_token");
+}
+
+#[tokio::test]
+#[ignore = "requires running Postgres instance (XQS_TEST_DATABASE_URL)"]
+async fn e2e_email_login_device_evict_and_delete_me() {
+    let url = std::env::var("XQS_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://xqs:xqs@localhost:5432/xqs".to_string());
+    let pool = lazy_pg_pool(&url).unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let cfg = test_config(&url, true);
+    let memory = Arc::new(MemoryStore::new());
+    let ephemeral: Arc<dyn EphemeralStore> = memory.clone();
+    let jwt = Arc::new(
+        JwtKeys::from_hex_seed(
+            cfg.jwt_private_key_hex.as_deref().unwrap(),
+            cfg.jwt_issuer.clone(),
+            cfg.access_ttl_sec,
+        )
+        .unwrap(),
+    );
+    let wechat = Arc::new(WechatClient::new(
+        None,
+        None,
+        cfg.wx_qr_page.clone(),
+        cfg.wx_env_version.clone(),
+        true,
+    ));
+    let email_sender = Arc::new(EmailSender::new(None, 465, None, None, None, true));
+    let dolopay = Arc::new(DoloPayClient::new(None, None, None, None, None));
+    let (qr_notify, _) = broadcast::channel(32);
+
+    let app = build_router(AppState {
+        config: cfg,
+        db: pool.clone(),
+        ephemeral: ephemeral.clone(),
+        jwt,
+        wechat,
+        email: email_sender,
+        dolopay,
+        qr_notify,
+        openapi_json: openapi::openapi_value(),
+    });
+
+    let tag = &Uuid::new_v4().simple().to_string()[..10];
+    let bound_email = format!("bound_{tag}@example.com");
+    let fresh_email = format!("fresh_{tag}@example.com");
+
+    // 1. Weapp login -> bind email -> email/verify falls back to the exact same user_id.
+    let (st_wx, _, body_wx) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/weapp/login",
+        None,
+        Some(json!({
+            "code": format!("dev:wx_del_{tag}"),
+            "deviceId": format!("weapp-{tag}"),
+            "deviceName": "微信小程序",
+            "appVersion": "1.0.0"
+        })),
+    )
+    .await;
+    assert_eq!(st_wx, StatusCode::OK);
+    let wx_auth: AuthResponse = serde_json::from_slice(&body_wx).unwrap();
+
+    let (st_bind_send, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/send",
+        None,
+        Some(json!({ "email": bound_email, "purpose": "bind" })),
+    )
+    .await;
+    assert_eq!(st_bind_send, StatusCode::OK);
+
+    // Seed known OTP 123456 for bind verification.
+    let bind_key = format!("otp:email:bind:{}", sha256_hex(&bound_email));
+    ephemeral
+        .set_ex(
+            &bind_key,
+            &json!({ "code_hash": sha256_hex("123456"), "attempts": 0, "purpose": "bind" })
+                .to_string(),
+            600,
+        )
+        .await
+        .unwrap();
+
+    let (st_bind, _, body_bind) = send_json(
+        &app,
+        Method::POST,
+        "/v1/me/email/bind",
+        Some(&wx_auth.tokens.access_token),
+        Some(json!({ "email": bound_email, "code": "123456" })),
+    )
+    .await;
+    assert_eq!(st_bind, StatusCode::OK);
+    let bound_profile: UserProfile = serde_json::from_slice(&body_bind).unwrap();
+    assert!(bound_profile.providers.iter().any(|p| p == "email"));
+
+    // Email login with bound email resolves to wx_auth.user.user_id.
+    let login_key = format!("otp:email:login:{}", sha256_hex(&bound_email));
+    ephemeral
+        .set_ex(
+            &login_key,
+            &json!({ "code_hash": sha256_hex("123456"), "attempts": 0, "purpose": "login" })
+                .to_string(),
+            600,
+        )
+        .await
+        .unwrap();
+    let (st_ev, _, body_ev) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/verify",
+        None,
+        Some(json!({
+            "email": bound_email,
+            "code": "123456",
+            "deviceId": format!("ios_{tag}"),
+            "deviceName": "iPhone · 象棋X App",
+            "platform": "ios",
+            "appVersion": "1.0.0",
+            "agreedLegalVersion": "2026-11"
+        })),
+    )
+    .await;
+    assert_eq!(st_ev, StatusCode::OK);
+    let ev_auth: AuthResponse = serde_json::from_slice(&body_ev).unwrap();
+    assert_eq!(ev_auth.user.user_id, wx_auth.user.user_id);
+
+    // 2. Unbound email login creates a brand new user_id, and hitting 3-device limit triggers eviction flow.
+    let fresh_login_key = format!("otp:email:login:{}", sha256_hex(&fresh_email));
+    for (idx, plat) in ["android", "h5", "desktop-mac"].iter().enumerate() {
+        ephemeral
+            .set_ex(
+                &fresh_login_key,
+                &json!({ "code_hash": sha256_hex("123456"), "attempts": 0, "purpose": "login" })
+                    .to_string(),
+                600,
+            )
+            .await
+            .unwrap();
+        let (s, _, b) = send_json(
+            &app,
+            Method::POST,
+            "/v1/auth/email/verify",
+            None,
+            Some(json!({
+                "email": fresh_email,
+                "code": "123456",
+                "deviceId": format!("fdev{idx}_{tag}"),
+                "deviceName": format!("Fresh Dev {idx}"),
+                "platform": plat,
+                "appVersion": "1.0.0",
+                "agreedLegalVersion": "2026-11"
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let a: AuthResponse = serde_json::from_slice(&b).unwrap();
+        assert_ne!(a.user.user_id, wx_auth.user.user_id);
+    }
+
+    // 4th device hits 409 device_limit with evictionToken; device-evict-login succeeds.
+    ephemeral
+        .set_ex(
+            &fresh_login_key,
+            &json!({ "code_hash": sha256_hex("123456"), "attempts": 0, "purpose": "login" })
+                .to_string(),
+            600,
+        )
+        .await
+        .unwrap();
+    let (st_lim, _, body_lim) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/verify",
+        None,
+        Some(json!({
+            "email": fresh_email,
+            "code": "123456",
+            "deviceId": format!("fdev4_{tag}"),
+            "deviceName": "Fresh Dev 4",
+            "platform": "desktop-linux",
+            "appVersion": "1.0.0"
+        })),
+    )
+    .await;
+    assert_eq!(st_lim, StatusCode::CONFLICT);
+    let lim_val: Value = serde_json::from_slice(&body_lim).unwrap();
+    assert_eq!(lim_val["code"], json!("device_limit"));
+    let eviction_token = lim_val["evictionToken"].as_str().unwrap().to_string();
+
+    let (st_evict, _, body_evict) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device-evict-login",
+        None,
+        Some(json!({
+            "evictionToken": eviction_token,
+            "evictAll": true
+        })),
+    )
+    .await;
+    assert_eq!(st_evict, StatusCode::OK);
+    let evicted_auth: AuthResponse = serde_json::from_slice(&body_evict).unwrap();
+    let fresh_user_id = evicted_auth.user.user_id;
+
+    // 3. DELETE /v1/me on fresh_user_id (no orders) -> 200 OK, old tokens rejected, email released.
+    let (st_del1, _, body_del1) = send_json(
+        &app,
+        Method::DELETE,
+        "/v1/me",
+        Some(&evicted_auth.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_del1, StatusCode::OK);
+    let del1: DeleteAccountResponse = serde_json::from_slice(&body_del1).unwrap();
+    assert!(del1.deleted);
+    assert!(del1.deleted_at > 0);
+
+    let (st_after_me, _, body_after_me) = send_json(
+        &app,
+        Method::GET,
+        "/v1/me",
+        Some(&evicted_auth.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_after_me, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        serde_json::from_slice::<ProblemDetails>(&body_after_me)
+            .unwrap()
+            .code,
+        "session_revoked"
+    );
+
+    let (st_after_ref, _, body_after_ref) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/refresh",
+        None,
+        Some(json!({
+            "refreshToken": evicted_auth.tokens.refresh_token,
+            "deviceId": format!("fdev4_{tag}")
+        })),
+    )
+    .await;
+    assert_eq!(st_after_ref, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        serde_json::from_slice::<ProblemDetails>(&body_after_ref)
+            .unwrap()
+            .code,
+        "invalid_refresh_token"
+    );
+
+    // Re-registering with the same email succeeds and assigns a new user_id.
+    ephemeral
+        .set_ex(
+            &fresh_login_key,
+            &json!({ "code_hash": sha256_hex("123456"), "attempts": 0, "purpose": "login" })
+                .to_string(),
+            600,
+        )
+        .await
+        .unwrap();
+    let (st_rereg, _, body_rereg) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/verify",
+        None,
+        Some(json!({
+            "email": fresh_email,
+            "code": "123456",
+            "deviceId": format!("fdev_new_{tag}"),
+            "deviceName": "Re-registered",
+            "platform": "ios",
+            "appVersion": "1.0.0"
+        })),
+    )
+    .await;
+    assert_eq!(st_rereg, StatusCode::OK);
+    let rereg_auth: AuthResponse = serde_json::from_slice(&body_rereg).unwrap();
+    assert_ne!(rereg_auth.user.user_id, fresh_user_id);
+
+    // 4. DELETE /v1/me on wx_auth.user.user_id WITH billing_orders + webhook + entitlement + sync + inbox.
+    let wx_uid = wx_auth.user.user_id;
+    let ent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO entitlements (user_id, plan_code, source, source_ref) VALUES ($1, 'member', 'purchase', 'test_order') RETURNING id",
+    )
+    .bind(wx_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let order_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO billing_orders (
+          out_trade_no, user_id, sku_code, sku_name, plan_code, duration_days,
+          amount_cents, channel, provider, remark_code, cashier_url, status, entitlement_id, expires_at
+        )
+        VALUES ($1, $2, 'pro_monthly', 'Pro 月卡', 'member', 31, 600, 'alipay', 'dolopay', 'REMARK123', 'https://pay.xiangqix.com/c/1', 'paid', $3, now() + interval '15 minutes')
+        RETURNING id
+        "#,
+    )
+    .bind(format!("XQX_TEST_{tag}"))
+    .bind(wx_uid)
+    .bind(ent_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO billing_webhook_events (idempotency_key, provider, order_id, payload) VALUES ($1, 'dolopay', $2, '{}'::jsonb)",
+    )
+    .bind(format!("wh_test_{tag}"))
+    .bind(order_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_messages (user_id, category, title, body) VALUES ($1, 'system', 'hello', 'world')",
+    )
+    .bind(wx_uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sync_records (user_id, entity_type, entity_id, server_version, client_updated_at, device_id, payload) VALUES ($1, 'pref', 'pref:theme', 1, 1700000000000, 'd1', '{}'::jsonb)",
+    )
+    .bind(wx_uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (st_del2, _, body_del2) = send_json(
+        &app,
+        Method::DELETE,
+        "/v1/me",
+        Some(&wx_auth.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_del2, StatusCode::OK);
+    let del2: DeleteAccountResponse = serde_json::from_slice(&body_del2).unwrap();
+    assert!(del2.deleted);
+
+    let user_row = sqlx::query("SELECT nickname, status FROM users WHERE id = $1")
+        .bind(wx_uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(user_row.get::<String, _>("nickname"), "已注销用户");
+    assert_eq!(user_row.get::<String, _>("status"), "deleted");
+
+    let order_row = sqlx::query(
+        "SELECT entitlement_id, cashier_url, remark_code FROM billing_orders WHERE id = $1",
+    )
+    .bind(order_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(order_row.get::<Option<Uuid>, _>("entitlement_id").is_none());
+    assert!(order_row.get::<Option<String>, _>("cashier_url").is_none());
+    assert!(order_row.get::<Option<String>, _>("remark_code").is_none());
+
+    let id_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identities WHERE user_id = $1")
+        .bind(wx_uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(id_count, 0);
+
+    // Clean up test rows.
+    let _ = sqlx::query("DELETE FROM billing_webhook_events WHERE order_id = $1")
+        .bind(order_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM billing_orders WHERE id = $1")
+        .bind(order_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(wx_uid)
+        .bind(rereg_auth.user.user_id)
         .execute(&pool)
         .await;
 }

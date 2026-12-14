@@ -51,6 +51,26 @@ pub async fn weapp_login(
 
 #[utoipa::path(
     post,
+    path = "/v1/auth/device-evict-login",
+    tag = "Auth",
+    request_body = auth_svc::DeviceEvictLoginRequest,
+    responses(
+        (status = 200, description = "Evicted selected old sessions and completed login", body = AuthResponse),
+        (status = 400, description = "Invalid eviction request", body = ProblemDetails),
+        (status = 401, description = "Invalid or expired evictionToken", body = ProblemDetails),
+        (status = 409, description = "Remaining active devices still exceed limit", body = ProblemDetails)
+    )
+)]
+pub async fn device_evict_login(
+    State(state): State<AppState>,
+    Json(req): Json<auth_svc::DeviceEvictLoginRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let auth = auth_svc::device_evict_login(&state, req).await?;
+    Ok(Json(auth))
+}
+
+#[utoipa::path(
+    post,
     path = "/v1/auth/qr/tickets",
     tag = "Auth",
     request_body = QrTicketCreateRequest,

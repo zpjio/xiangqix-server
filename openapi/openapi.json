@@ -230,6 +230,52 @@
         ],
         "type": "object"
       },
+      "DeleteAccountResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "deletedAt": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "deletedAt"
+        ],
+        "type": "object"
+      },
+      "DeviceEvictLoginRequest": {
+        "properties": {
+          "appVersion": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "evictAll": {
+            "type": "boolean"
+          },
+          "evictSessionIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "evictionToken": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "evictionToken"
+        ],
+        "type": "object"
+      },
       "DeviceInfo": {
         "description": "Registered device/session metadata.",
         "properties": {
@@ -1935,6 +1981,66 @@
         ]
       }
     },
+    "/v1/auth/device-evict-login": {
+      "post": {
+        "operationId": "device_evict_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceEvictLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthResponse"
+                }
+              }
+            },
+            "description": "Evicted selected old sessions and completed login"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid eviction request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid or expired evictionToken"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Remaining active devices still exceed limit"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
     "/v1/auth/email/send": {
       "post": {
         "operationId": "email_send",
@@ -2765,6 +2871,54 @@
       }
     },
     "/v1/me": {
+      "delete": {
+        "operationId": "delete_me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteAccountResponse"
+                }
+              }
+            },
+            "description": "Account permanently deleted and identities released"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized or session revoked"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Account disabled"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Rate limited"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      },
       "get": {
         "operationId": "get_me",
         "responses": {

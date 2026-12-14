@@ -428,82 +428,128 @@ pub async fn settle_dolopay_webhook(
     }
 
     let now = Utc::now();
+    let mut granted_entitlement = false;
 
-    // 4. Only grant entitlement on PAID status and when order is not already paid.
+    // 4. Only grant entitlement on PAID status when order is not already paid and user is active.
     if payload.status.eq_ignore_ascii_case("PAID") && current_status != "paid" {
-        let ends_at: Option<DateTime<Utc>> = match duration_days {
-            None => None, // Lifetime entitlement!
-            Some(days) => {
-                // Stack onto existing active grant of the same plan_code so renewal never loses days.
-                let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
-                    r#"
-                    SELECT MAX(ends_at)
-                    FROM entitlements
-                    WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
-                    "#,
-                )
+        let user_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
                 .bind(user_id)
-                .bind(&plan_code)
-                .bind(now)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
-                let base_start = current_max_end.unwrap_or(now);
-                Some(base_start + Duration::days(i64::from(days.max(1))))
-            }
-        };
 
-        let entitlement_id: Uuid = sqlx::query_scalar(
-            r#"
-            INSERT INTO entitlements (user_id, plan_code, source, source_ref, starts_at, ends_at)
-            VALUES ($1, $2, 'purchase', $3, $4, $5)
-            RETURNING id
-            "#,
-        )
-        .bind(user_id)
-        .bind(&plan_code)
-        .bind(format!("dolopay:{}", payload.order_id))
-        .bind(now)
-        .bind(ends_at)
-        .fetch_one(&mut *tx)
-        .await?;
+        if user_status.as_deref() == Some("active") {
+            let ends_at: Option<DateTime<Utc>> = match duration_days {
+                None => None, // Lifetime entitlement!
+                Some(days) => {
+                    // Stack onto existing active grant of the same plan_code so renewal never loses days.
+                    let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+                        r#"
+                        SELECT MAX(ends_at)
+                        FROM entitlements
+                        WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
+                        "#,
+                    )
+                    .bind(user_id)
+                    .bind(&plan_code)
+                    .bind(now)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let base_start = current_max_end.unwrap_or(now);
+                    Some(base_start + Duration::days(i64::from(days.max(1))))
+                }
+            };
 
-        sqlx::query(
-            r#"
-            UPDATE billing_orders
-            SET status = 'paid',
-                provider_order_id = $2,
-                entitlement_id = $3,
-                paid_at = $4,
-                updated_at = $4
-            WHERE id = $1
-            "#,
-        )
-        .bind(order_id)
-        .bind(&payload.order_id)
-        .bind(entitlement_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+            let entitlement_id: Uuid = sqlx::query_scalar(
+                r#"
+                INSERT INTO entitlements (user_id, plan_code, source, source_ref, starts_at, ends_at)
+                VALUES ($1, $2, 'purchase', $3, $4, $5)
+                RETURNING id
+                "#,
+            )
+            .bind(user_id)
+            .bind(&plan_code)
+            .bind(format!("dolopay:{}", payload.order_id))
+            .bind(now)
+            .bind(ends_at)
+            .fetch_one(&mut *tx)
+            .await?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO audit_log (user_id, actor, action, detail)
-            VALUES ($1, 'dolopay_webhook', 'billing_order_paid', $2)
-            "#,
-        )
-        .bind(user_id)
-        .bind(json!({
-            "orderId": order_id,
-            "outTradeNo": payload.out_trade_no,
-            "providerOrderId": payload.order_id,
-            "skuCode": sku_code,
-            "planCode": plan_code,
-            "amountCents": expected_amount_cents,
-            "entitlementId": entitlement_id,
-            "endsAt": ends_at.map(|dt| dt.timestamp_millis()),
-        }))
-        .execute(&mut *tx)
-        .await?;
+            sqlx::query(
+                r#"
+                UPDATE billing_orders
+                SET status = 'paid',
+                    provider_order_id = $2,
+                    entitlement_id = $3,
+                    paid_at = $4,
+                    updated_at = $4
+                WHERE id = $1
+                "#,
+            )
+            .bind(order_id)
+            .bind(&payload.order_id)
+            .bind(entitlement_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO audit_log (user_id, actor, action, detail)
+                VALUES ($1, 'dolopay_webhook', 'billing_order_paid', $2)
+                "#,
+            )
+            .bind(user_id)
+            .bind(json!({
+                "orderId": order_id,
+                "outTradeNo": payload.out_trade_no,
+                "providerOrderId": payload.order_id,
+                "skuCode": sku_code,
+                "planCode": plan_code,
+                "amountCents": expected_amount_cents,
+                "entitlementId": entitlement_id,
+                "endsAt": ends_at.map(|dt| dt.timestamp_millis()),
+            }))
+            .execute(&mut *tx)
+            .await?;
+
+            granted_entitlement = true;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE billing_orders
+                SET status = 'paid',
+                    provider_order_id = $2,
+                    paid_at = $3,
+                    updated_at = $3
+                WHERE id = $1
+                "#,
+            )
+            .bind(order_id)
+            .bind(&payload.order_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO audit_log (user_id, actor, action, detail)
+                VALUES ($1, 'dolopay_webhook', 'billing_order_paid_inactive_user', $2)
+                "#,
+            )
+            .bind(user_id)
+            .bind(json!({
+                "orderId": order_id,
+                "outTradeNo": payload.out_trade_no,
+                "providerOrderId": payload.order_id,
+                "skuCode": sku_code,
+                "planCode": plan_code,
+                "amountCents": expected_amount_cents,
+                "userStatus": user_status,
+            }))
+            .execute(&mut *tx)
+            .await?;
+        }
     } else if payload.status.eq_ignore_ascii_case("REJECTED") && current_status != "paid" {
         sqlx::query(
             "UPDATE billing_orders SET status = 'rejected', updated_at = now() WHERE id = $1",
@@ -528,7 +574,7 @@ pub async fn settle_dolopay_webhook(
 
     tx.commit().await?;
 
-    if payload.status.eq_ignore_ascii_case("PAID") && current_status != "paid" {
+    if granted_entitlement {
         let end_ms_opt = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
             "SELECT ends_at FROM entitlements WHERE user_id = $1 AND source_ref = $2 ORDER BY created_at DESC LIMIT 1",
         )

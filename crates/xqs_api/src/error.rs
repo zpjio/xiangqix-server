@@ -11,6 +11,7 @@ use xqs_domain::QuotaError;
 pub struct ApiError {
     pub status: StatusCode,
     pub body: Box<ProblemDetails>,
+    pub extra: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ApiError {
@@ -31,7 +32,13 @@ impl ApiError {
                 detail,
                 request_id: None,
             }),
+            extra: None,
         }
+    }
+
+    pub fn with_extra(mut self, extra: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.extra = Some(extra);
+        self
     }
 
     pub fn bad_request(code: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -143,10 +150,16 @@ impl From<sqlx::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let mut val = serde_json::to_value(&*self.body).unwrap_or_else(|_| serde_json::json!({}));
+        if let (Some(extra), Some(obj)) = (self.extra, val.as_object_mut()) {
+            for (k, v) in extra {
+                obj.insert(k, v);
+            }
+        }
         (
             self.status,
             [(CONTENT_TYPE, "application/problem+json")],
-            Json(*self.body),
+            Json(val),
         )
             .into_response()
     }

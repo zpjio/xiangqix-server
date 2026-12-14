@@ -355,9 +355,81 @@ pub async fn load_user_profile(
     })
 }
 
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceEvictLoginRequest {
+    pub eviction_token: String,
+    #[serde(default)]
+    pub evict_session_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub evict_all: bool,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub app_version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredEvictionTicket {
+    user_id: Uuid,
+    device_id: String,
+    device_name: String,
+    platform: Platform,
+    app_version: String,
+    login_provider: String,
+}
+
+const EVICTION_TOKEN_TTL_SEC: u64 = 300;
+
+fn eviction_ticket_key(token: &str) -> String {
+    format!("device_evict:{token}")
+}
+
+async fn load_active_devices_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Vec<DeviceInfo>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, device_id, device_name, platform, app_version, last_seen_at
+        FROM sessions
+        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
+        ORDER BY last_seen_at ASC
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut devices = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sid: Uuid = row.get("id");
+        let platform_str: String = row.get("platform");
+        let platform: Platform = serde_json::from_value(json!(platform_str)).map_err(|e| {
+            ApiError::internal(format!("invalid stored platform '{platform_str}': {e}"))
+        })?;
+        let last_seen: DateTime<Utc> = row.get("last_seen_at");
+        devices.push(DeviceInfo {
+            session_id: Some(sid),
+            device_id: row.get("device_id"),
+            device_name: row.get("device_name"),
+            platform,
+            app_version: row.get("app_version"),
+            last_seen_at: Some(last_seen.timestamp_millis()),
+            is_current: false,
+        });
+    }
+    Ok(devices)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn issue_session(
     tx: &mut Transaction<'_, Postgres>,
+    ephemeral: &dyn crate::ephemeral::EphemeralStore,
     jwt: &JwtKeys,
     config: &Config,
     user_id: Uuid,
@@ -391,7 +463,46 @@ async fn issue_session(
 
     let active_devices = count_active_devices(&mut **tx, user_id, now).await?;
     let ent = load_effective_entitlement(tx, user_id, now).await?;
-    xqs_domain::check_device_quota(active_devices, existing_for_device.is_some(), &ent.features)?;
+    if let Err(quota_err) =
+        xqs_domain::check_device_quota(active_devices, existing_for_device.is_some(), &ent.features)
+    {
+        let devices = load_active_devices_in_tx(tx, user_id, now).await?;
+        let mut extra = serde_json::Map::new();
+        extra.insert("limit".to_string(), json!(ent.features.max_devices));
+        extra.insert("currentActive".to_string(), json!(active_devices));
+        extra.insert("devices".to_string(), json!(devices));
+        // 仅对直连登录（weapp / email）签发一次性预认证踢人凭证；扫码确认由已登录端在设备管理中移除后重扫
+        if login_provider != "qr_weapp" {
+            let eviction_token =
+                format!("xqe_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let ticket = StoredEvictionTicket {
+                user_id,
+                device_id: device_id.to_string(),
+                device_name: device_name.to_string(),
+                platform,
+                app_version: app_version.to_string(),
+                login_provider: login_provider.to_string(),
+            };
+            if let Ok(serialized) = serde_json::to_string(&ticket) {
+                match ephemeral
+                    .set_ex(
+                        &eviction_ticket_key(&eviction_token),
+                        &serialized,
+                        EVICTION_TOKEN_TTL_SEC,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        extra.insert("evictionToken".to_string(), json!(eviction_token));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to store device eviction ticket");
+                    }
+                }
+            }
+        }
+        return Err(ApiError::conflict(quota_err.code(), quota_err.to_string()).with_extra(extra));
+    }
 
     sqlx::query(
         "UPDATE sessions SET revoked_at = $3, revoke_reason = 'relogin' WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
@@ -485,6 +596,7 @@ pub async fn weapp_login(
 
     let auth = issue_session(
         &mut tx,
+        state.ephemeral.as_ref(),
         &state.jwt,
         &state.config,
         user_id,
@@ -493,6 +605,109 @@ pub async fn weapp_login(
         Platform::Weapp,
         &req.app_version,
         "wechat_weapp",
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(auth)
+}
+
+/// Complete login after `409 device_limit` by revoking selected old sessions with a single-use eviction token.
+pub async fn device_evict_login(
+    state: &AppState,
+    req: DeviceEvictLoginRequest,
+) -> Result<AuthResponse, ApiError> {
+    let token = req.eviction_token.trim();
+    if token.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_eviction_token",
+            "evictionToken is required",
+        ));
+    }
+    let key = eviction_ticket_key(token);
+    let raw = state
+        .ephemeral
+        .get(&key)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::unauthorized(
+                "invalid_eviction_token",
+                "eviction token expired or already used; please sign in again",
+            )
+        })?;
+    // Strictly single-use
+    let _ = state.ephemeral.del(&key).await;
+
+    let ticket: StoredEvictionTicket = serde_json::from_str(&raw)
+        .map_err(|e| ApiError::internal(format!("decode eviction ticket: {e}")))?;
+
+    if !req.evict_all && req.evict_session_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "evict_selection_required",
+            "select at least one device to sign out",
+        ));
+    }
+
+    let target_device_id = if req.device_id.trim().is_empty() {
+        ticket.device_id.clone()
+    } else {
+        sanitize_device_id(&req.device_id)?
+    };
+    let target_device_name = if req.device_name.trim().is_empty() {
+        ticket.device_name.clone()
+    } else {
+        req.device_name.clone()
+    };
+    let target_app_version = if req.app_version.trim().is_empty() {
+        ticket.app_version.clone()
+    } else {
+        req.app_version.clone()
+    };
+
+    let now = Utc::now();
+    let mut tx = state.db.begin().await?;
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(ticket.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
+        return Err(ApiError::unauthorized(
+            "invalid_eviction_token",
+            "account no longer exists; please sign in again",
+        ));
+    }
+
+    if req.evict_all {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, revoke_reason = 'evicted_by_new_login' WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(ticket.user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $3, revoke_reason = 'evicted_by_new_login' WHERE user_id = $1 AND id = ANY($2) AND revoked_at IS NULL",
+        )
+        .bind(ticket.user_id)
+        .bind(&req.evict_session_ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let auth = issue_session(
+        &mut tx,
+        state.ephemeral.as_ref(),
+        &state.jwt,
+        &state.config,
+        ticket.user_id,
+        &target_device_id,
+        &target_device_name,
+        ticket.platform,
+        &target_app_version,
+        &ticket.login_provider,
     )
     .await?;
 
@@ -698,6 +913,7 @@ pub async fn confirm_qr_ticket(
     let mut tx = state.db.begin().await?;
     let auth = issue_session(
         &mut tx,
+        state.ephemeral.as_ref(),
         &state.jwt,
         &state.config,
         user_id,
@@ -1065,6 +1281,7 @@ pub async fn email_verify(
     let user_id = find_or_create_email_user(&mut tx, &email).await?;
     let auth = issue_session(
         &mut tx,
+        state.ephemeral.as_ref(),
         &state.jwt,
         &state.config,
         user_id,
@@ -1455,6 +1672,157 @@ pub async fn revoke_device(
         ));
     }
     Ok(())
+}
+
+/// Permanently delete the authenticated user's account, identities, sessions, synced records,
+/// inbox messages, and entitlements; if billing orders exist, anonymize orders and retain a
+/// deleted user tombstone for financial/audit compliance without retaining PII.
+pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<i64, ApiError> {
+    let rate_key = format!("rl:account:delete:{user_id}");
+    let count = state
+        .ephemeral
+        .incr_with_ttl(&rate_key, 3600)
+        .await
+        .map_err(ApiError::internal)?;
+    if count > 5 {
+        return Err(ApiError::too_many_requests(
+            "rate_limited",
+            "请求过于频繁，请稍后再试",
+        ));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let Some(status) = status else {
+        return Err(ApiError::unauthorized(
+            "session_revoked",
+            "account does not exist",
+        ));
+    };
+    if status != "active" {
+        return Err(ApiError::forbidden(
+            "account_disabled",
+            format!("account is in '{status}' state"),
+        ));
+    }
+
+    let now = Utc::now();
+    let deleted_at_ms = now.timestamp_millis();
+
+    // 1. Release all identities (wechat_weapp / wechat_union / email / phone / apple) for re-registration.
+    sqlx::query("DELETE FROM identities WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 2. Delete all sessions / refresh tokens so active JWTs and refresh tokens fail immediately.
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 3. Delete all cloud sync entities and idempotency log.
+    sqlx::query("DELETE FROM sync_records WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sync_mutation_log WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 4. Delete inbox direct messages & broadcast read records.
+    sqlx::query("DELETE FROM user_messages WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM inbox_campaign_reads WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 5. Delete user redemptions BEFORE entitlements (redemptions.entitlement_id has no ON DELETE CASCADE).
+    sqlx::query("DELETE FROM redemptions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 6. Check for billing orders (billing_orders.entitlement_id & billing_webhook_events.order_id have no cascade).
+    let has_orders: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM billing_orders WHERE user_id = $1)")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    if has_orders {
+        sqlx::query(
+            r#"
+            UPDATE billing_orders
+            SET entitlement_id = NULL,
+                cashier_url = NULL,
+                remark_code = NULL,
+                status = CASE WHEN status IN ('pending', 'awaiting_approval') THEN 'expired' ELSE status END,
+                updated_at = $2
+            WHERE user_id = $1
+            "#,
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM entitlements WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET nickname = '已注销用户',
+                avatar_url = NULL,
+                status = 'deleted',
+                sync_seq = 0,
+                deletion_requested_at = $2,
+                updated_at = $2
+            WHERE id = $1
+            "#,
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM entitlements WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO audit_log (user_id, actor, action, detail) VALUES ($1, $2, 'account_deleted', $3)",
+    )
+    .bind(user_id)
+    .bind(format!("user:{user_id}"))
+    .bind(json!({
+        "deletedAt": deleted_at_ms,
+        "retainedAnonymizedOrders": has_orders,
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(deleted_at_ms)
 }
 
 #[cfg(test)]

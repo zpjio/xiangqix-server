@@ -4,6 +4,35 @@ use std::path::PathBuf;
 
 use xq_sync_proto::{MetaFeatureFlags, MetaMinClientVersions};
 
+pub const DEFAULT_CORS_ORIGINS: &[&str] = &[
+    "capacitor://localhost",
+    "https://localhost",
+    "https://appassets.xiangqix.local",
+    "https://xiangqix.com",
+    "https://www.xiangqix.com",
+    "https://m.xiangqix.com",
+    "http://localhost:10086",
+];
+
+pub fn default_cors_origins() -> Vec<String> {
+    DEFAULT_CORS_ORIGINS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn merge_cors_origins(extra_csv: Option<&str>) -> Vec<String> {
+    let mut out = default_cors_origins();
+    if let Some(raw) = extra_csv {
+        for origin in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing| existing == origin) {
+                out.push(origin.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind_addr: String,
@@ -55,7 +84,7 @@ impl Default for Config {
             redis_url: "memory://".to_string(),
             auto_migrate: false,
             log_json: false,
-            cors_origins: Vec::new(),
+            cors_origins: default_cors_origins(),
             cors_allow_any: false,
             jwt_private_key_hex: None,
             jwt_issuer: "xiangqix-server".to_string(),
@@ -116,14 +145,7 @@ impl Config {
             std::env::var("XQS_LOG_FORMAT").as_deref(),
             Ok("json") | Ok("JSON")
         );
-        if let Ok(v) = std::env::var("XQS_CORS_ORIGINS") {
-            cfg.cors_origins = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
-        }
+        cfg.cors_origins = merge_cors_origins(env_non_empty("XQS_CORS_ORIGINS").as_deref());
         cfg.cors_allow_any = env_bool("XQS_CORS_ALLOW_ANY", false);
 
         cfg.jwt_private_key_hex = env_non_empty("XQS_JWT_PRIVATE_KEY_HEX");
@@ -211,8 +233,7 @@ impl Config {
             ),
             email_login_enabled: env_bool(
                 "XQS_FLAG_EMAIL_LOGIN_ENABLED",
-                // Login is off by default; binding is the primary email OTP path.
-                false,
+                smtp_configured || cfg.allow_dev_auth,
             ),
             email_bind_enabled: env_bool(
                 "XQS_FLAG_EMAIL_BIND_ENABLED",
@@ -277,4 +298,28 @@ fn env_u64(key: &str) -> Option<u64> {
 
 fn env_i64(key: &str) -> Option<i64> {
     std::env::var(key).ok()?.trim().parse::<i64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_cors_origins, DEFAULT_CORS_ORIGINS};
+
+    #[test]
+    fn merge_cors_origins_preserves_defaults_and_dedups_extras() {
+        let defaults_only = merge_cors_origins(None);
+        assert_eq!(defaults_only.len(), DEFAULT_CORS_ORIGINS.len());
+        for expected in DEFAULT_CORS_ORIGINS {
+            assert!(defaults_only.iter().any(|o| o == expected));
+        }
+
+        let empty_str = merge_cors_origins(Some("  ,  "));
+        assert_eq!(empty_str, defaults_only);
+
+        let merged = merge_cors_origins(Some(
+            "https://xiangqix.com, https://staging.xiangqix.com, http://localhost:10086, https://app.example.com",
+        ));
+        assert_eq!(merged.len(), DEFAULT_CORS_ORIGINS.len() + 2);
+        assert!(merged.iter().any(|o| o == "https://staging.xiangqix.com"));
+        assert!(merged.iter().any(|o| o == "https://app.example.com"));
+    }
 }

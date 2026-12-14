@@ -4,9 +4,11 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use utoipa::ToSchema;
 use uuid::Uuid;
 use xq_sync_proto::{
     DevicesResponse, EntitlementsResponse, PlanFeaturesDto, ProblemDetails, RedeemRequest,
@@ -56,6 +58,35 @@ pub async fn patch_me(
 ) -> Result<Json<UserProfile>, ApiError> {
     let profile = auth_svc::update_profile(&state.db, auth.user_id, req).await?;
     Ok(Json(profile))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAccountResponse {
+    pub deleted: bool,
+    pub deleted_at: i64,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/v1/me",
+    tag = "Account",
+    responses(
+        (status = 200, description = "Account permanently deleted and identities released", body = DeleteAccountResponse),
+        (status = 401, description = "Unauthorized or session revoked", body = ProblemDetails),
+        (status = 403, description = "Account disabled", body = ProblemDetails),
+        (status = 429, description = "Rate limited", body = ProblemDetails)
+    )
+)]
+pub async fn delete_me(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<DeleteAccountResponse>, ApiError> {
+    let deleted_at = auth_svc::delete_account(&state, auth.user_id).await?;
+    Ok(Json(DeleteAccountResponse {
+        deleted: true,
+        deleted_at,
+    }))
 }
 
 #[utoipa::path(

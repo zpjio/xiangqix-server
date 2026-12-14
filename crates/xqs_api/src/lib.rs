@@ -110,6 +110,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/openapi.json", get(routes::meta::openapi_json))
         .route("/v1/meta", get(routes::meta::v1_meta))
         .route("/v1/auth/weapp/login", post(routes::auth::weapp_login))
+        .route(
+            "/v1/auth/device-evict-login",
+            post(routes::auth::device_evict_login),
+        )
         .route("/v1/auth/qr/tickets", post(routes::auth::create_qr_ticket))
         .route(
             "/v1/auth/qr/tickets/{id}",
@@ -132,7 +136,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/logout", post(routes::auth::logout))
         .route(
             "/v1/me",
-            get(routes::account::get_me).patch(routes::account::patch_me),
+            get(routes::account::get_me)
+                .patch(routes::account::patch_me)
+                .delete(routes::account::delete_me),
         )
         .route("/v1/me/devices", get(routes::account::get_devices))
         .route(
@@ -330,17 +336,18 @@ fn build_cors(config: &Config) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE]);
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE])
+        .max_age(Duration::from_secs(600));
 
-    if !config.cors_origins.is_empty() {
+    if config.cors_allow_any {
+        base.allow_origin(Any)
+    } else if !config.cors_origins.is_empty() {
         let origins: Vec<HeaderValue> = config
             .cors_origins
             .iter()
             .filter_map(|o| HeaderValue::from_str(o).ok())
             .collect();
         base.allow_origin(AllowOrigin::list(origins))
-    } else if config.cors_allow_any {
-        base.allow_origin(Any)
     } else {
         base
     }
