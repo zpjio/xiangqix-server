@@ -1631,6 +1631,11 @@ async fn e2e_email_login_device_evict_and_delete_me() {
     assert_eq!(st_bind, StatusCode::OK);
     let bound_profile: UserProfile = serde_json::from_slice(&body_bind).unwrap();
     assert!(bound_profile.providers.iter().any(|p| p == "email"));
+    // Bound mailbox is disclosed in masked form (mask_email keeps first 2 chars).
+    assert_eq!(
+        bound_profile.masked_email.as_deref(),
+        Some("bo***@example.com")
+    );
 
     // Email login with bound email resolves to wx_auth.user.user_id.
     let login_key = format!("otp:email:login:{}", sha256_hex(&bound_email));

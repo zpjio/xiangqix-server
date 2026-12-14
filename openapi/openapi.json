@@ -1854,6 +1854,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "maskedEmail": {
+            "description": "Masked email bound to the account (e.g. `ali***@example.com`), when the\nserver can disclose it. Serves as the authoritative source so clients can\nshow the bound mailbox even after a QR login where no email was entered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "nickname": {
             "type": "string"
           },

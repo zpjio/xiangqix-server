@@ -344,12 +344,29 @@ pub async fn load_user_profile(
     .fetch_all(&mut *conn)
     .await?;
 
+    // Disclose the bound mailbox's masked form (stored in provider_meta at bind /
+    // login time) so clients can always show which email is bound, even after a
+    // QR login where no email was entered on that device.
+    let masked_email: Option<String> = sqlx::query_scalar(
+        "SELECT provider_meta FROM identities WHERE user_id = $1 AND provider = 'email' LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .and_then(|meta: serde_json::Value| {
+        meta.get("mask")
+            .and_then(|m| m.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    });
+
     let created_at: DateTime<Utc> = user_row.get("created_at");
     Ok(UserProfile {
         user_id: user_row.get("id"),
         nickname: user_row.get("nickname"),
         avatar_url: user_row.get("avatar_url"),
         providers,
+        masked_email,
         sync_seq: user_row.get("sync_seq"),
         created_at: created_at.timestamp_millis(),
     })
