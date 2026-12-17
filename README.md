@@ -11,7 +11,8 @@
 - `migrations/`：`sqlx` PostgreSQL 迁移脚本
 - `openapi/openapi.json`：代码生成的 OpenAPI 3.1 规范（CI 检查与代码无漂移）
 - `deploy/docker-compose.yml`：本地开发用 PostgreSQL 16 + Redis 7
-- `deploy/prod/`：阿里云 ECS 生产部署套件（`Dockerfile`、`docker-compose.prod.yml`、`Caddyfile`、OSS 加密备份脚本与 [DEPLOYMENT.md](deploy/prod/DEPLOYMENT.md)）
+- `deploy/prod/`：阿里云 ECS 容器化部署套件（`Dockerfile`、`docker-compose.prod.yml`、`Caddyfile`、OSS 加密备份脚本）—— **历史 docker compose 方案，当前生产为 systemd 直装**，以工作区 `docs/ops/` 运维手册为准
+- `deploy/systemd/`：当前生产实际使用的 systemd 部署脚本与单元（`deploy-ecs.sh` 等）
 - `docs/`：架构总览与 ADR 决策记录
 
 ## 常用命令
