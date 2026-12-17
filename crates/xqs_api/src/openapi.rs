@@ -62,6 +62,8 @@ use xq_sync_proto::{
         crate::routes::sync::get_record,
         crate::routes::download::download_file,
         crate::routes::admin::admin_download_stats,
+        crate::routes::download_channel::get_download_channel,
+        crate::routes::download_channel::update_download_channel,
     ),
     components(schemas(
         EntityType,
@@ -138,6 +140,8 @@ use xq_sync_proto::{
         crate::routes::admin::DownloadFileStatDto,
         crate::routes::admin::DownloadDayStatDto,
         crate::routes::admin::DownloadPlatformStatDto,
+        crate::routes::download_channel::DownloadChannelDto,
+        crate::routes::download_channel::UpdateDownloadChannelRequest,
     ))
 )]
 pub struct ApiDoc;

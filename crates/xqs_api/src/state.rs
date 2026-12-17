@@ -13,6 +13,7 @@ use crate::providers::dolopay::DoloPayClient;
 use crate::providers::email::EmailSender;
 use crate::providers::oss::OssClient;
 use crate::providers::wechat::WechatClient;
+use crate::routes::download_channel::DownloadChannel;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -26,4 +27,6 @@ pub struct AppState {
     pub oss: Option<Arc<OssClient>>,
     pub qr_notify: broadcast::Sender<Uuid>,
     pub openapi_json: serde_json::Value,
+    /// 下载通道配置缓存：`(channel, last_refresh)`；None 表示尚未加载。
+    pub download_channel: Arc<tokio::sync::RwLock<Option<(DownloadChannel, std::time::Instant)>>>,
 }

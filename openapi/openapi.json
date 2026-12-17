@@ -370,6 +370,26 @@
         ],
         "type": "object"
       },
+      "DownloadChannelDto": {
+        "properties": {
+          "cdnAuthConfigured": {
+            "description": "是否已配置 URL 鉴权密钥（不回显密钥明文）",
+            "type": "boolean"
+          },
+          "cdnBase": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "cdnBase",
+          "cdnAuthConfigured"
+        ],
+        "type": "object"
+      },
       "DownloadDayStatDto": {
         "properties": {
           "count": {
@@ -1890,6 +1910,36 @@
         ],
         "type": "object"
       },
+      "UpdateDownloadChannelRequest": {
+        "properties": {
+          "cdnAuthKeyA": {
+            "description": "仅当需要更新鉴权密钥时传入（可选，空串视为清除）",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cdnAuthKeyB": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cdnBase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateProfileRequest": {
         "description": "Profile update request (`PATCH /v1/me`).",
         "properties": {
@@ -2078,6 +2128,84 @@
         "summary": "Dependency readiness probe (`SELECT 1` on PostgreSQL + ephemeral/Redis ping).",
         "tags": [
           "Meta"
+        ]
+      }
+    },
+    "/v1/admin/download-channel": {
+      "get": {
+        "operationId": "get_download_channel",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadChannelDto"
+                }
+              }
+            },
+            "description": "当前下载通道配置"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "缺少或无效管理员会话"
+          }
+        },
+        "tags": [
+          "Admin"
+        ]
+      },
+      "put": {
+        "operationId": "update_download_channel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDownloadChannelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadChannelDto"
+                }
+              }
+            },
+            "description": "更新后的下载通道配置"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "参数非法（mode 取值）"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "缺少或无效管理员会话"
+          }
+        },
+        "tags": [
+          "Admin"
         ]
       }
     },

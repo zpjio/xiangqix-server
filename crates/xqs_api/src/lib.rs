@@ -113,6 +113,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         oss,
         qr_notify,
         openapi_json: openapi::openapi_value(),
+        download_channel: Arc::new(tokio::sync::RwLock::new(None)),
     };
     Ok(build_router(state))
 }
@@ -264,6 +265,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/admin/downloads",
             get(routes::admin::admin_download_stats),
+        )
+        .route(
+            "/v1/admin/download-channel",
+            get(routes::download_channel::get_download_channel)
+                .put(routes::download_channel::update_download_channel),
         )
         .route(
             "/v1/admin/billing/orders",

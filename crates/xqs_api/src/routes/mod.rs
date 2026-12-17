@@ -5,6 +5,7 @@ pub mod auth;
 pub mod billing;
 pub mod content;
 pub mod download;
+pub mod download_channel;
 pub mod messages;
 pub mod meta;
 pub mod sync;

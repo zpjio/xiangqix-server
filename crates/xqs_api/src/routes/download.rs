@@ -18,6 +18,7 @@ use xq_sync_proto::ProblemDetails;
 use crate::ephemeral::EphemeralStore;
 use crate::error::ApiError;
 use crate::routes::auth::{extract_client_ip, ClientPeer};
+use crate::routes::download_channel::{build_cdn_redirect, DownloadChannel};
 use crate::state::AppState;
 
 /// 同 IP+文件去重窗口（秒），与旧 Python 计数器口径一致。
@@ -55,6 +56,18 @@ pub async fn download_file(
 ) -> Result<Response, ApiError> {
     // 1. 路径安全校验
     validate_key(&key)?;
+
+    // 1.5 下载通道切换：cdn 模式命中白名单则 302 跳 CDN（HEAD 同样跳，让预检也落到 CDN）。
+    let channel = DownloadChannel::load(&state).await;
+    if channel.cdn_enabled() && channel.validate_redirect_target(&key).is_some() {
+        if method == Method::GET {
+            let ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+            // cdn 跳转也记一次（source=cdn），通道用量可与 ecs 比对
+            record_download_event_cdn(state.clone(), key.clone(), &headers, ip);
+        }
+        return build_cdn_redirect(&channel, &key);
+        // 白名单未命中：不跳转，回落到 ecs 流式（若 OSS 已配置），保持老对象可下载
+    }
 
     // 2. 确认 OSS 客户端可用
     let oss = state.oss.as_ref().ok_or_else(|| {
@@ -233,6 +246,32 @@ fn record_download_event(state: AppState, key: String, headers: &HeaderMap, ip: 
 
     let platform = infer_platform(ua.as_deref(), &key);
     let source = infer_source(ua.as_deref(), referer.as_deref());
+
+    record_download_event_with_source(state, key, headers, ip, platform, source);
+}
+
+/// cdn 302 跳转时也记一次事件，source 固定为 `cdn`，便于比对两通道实际用量。
+fn record_download_event_cdn(state: AppState, key: String, headers: &HeaderMap, ip: String) {
+    let ua = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(256).collect::<String>());
+    let platform = infer_platform(ua.as_deref(), &key);
+    record_download_event_with_source(state, key, headers, ip, platform, "cdn");
+}
+
+fn record_download_event_with_source(
+    state: AppState,
+    key: String,
+    headers: &HeaderMap,
+    ip: String,
+    platform: &'static str,
+    source: &'static str,
+) {
+    let ua = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(256).collect::<String>());
 
     tokio::spawn(async move {
         let ip_hash = crate::jwt::sha256_hex(&ip);

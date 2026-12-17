@@ -177,7 +177,10 @@ async fn record_failed_attempt(state: &AppState, ip: &str, reason: &str) -> ApiE
     }
 }
 
-async fn verify_admin_request(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+pub(crate) async fn verify_admin_request(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
     let (expected_token, ip) = enforce_access_mode(headers, &state.config)?;
     check_ip_not_locked(state, &ip).await?;
 

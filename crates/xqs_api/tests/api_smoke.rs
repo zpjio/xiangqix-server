@@ -1642,6 +1642,7 @@ async fn e2e_email_login_device_evict_and_delete_me() {
         oss: None,
         qr_notify,
         openapi_json: openapi::openapi_value(),
+        download_channel: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
     });
 
     let tag = &Uuid::new_v4().simple().to_string()[..10];
