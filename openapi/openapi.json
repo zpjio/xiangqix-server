@@ -1,6 +1,44 @@
 {
   "components": {
     "schemas": {
+      "AdminDownloadStatsResponse": {
+        "properties": {
+          "byDay": {
+            "items": {
+              "$ref": "#/components/schemas/DownloadDayStatDto"
+            },
+            "type": "array"
+          },
+          "byFile": {
+            "items": {
+              "$ref": "#/components/schemas/DownloadFileStatDto"
+            },
+            "type": "array"
+          },
+          "byPlatform": {
+            "items": {
+              "$ref": "#/components/schemas/DownloadPlatformStatDto"
+            },
+            "type": "array"
+          },
+          "days": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "days",
+          "total",
+          "byFile",
+          "byDay",
+          "byPlatform"
+        ],
+        "type": "object"
+      },
       "AuthResponse": {
         "description": "Unified auth completion payload.",
         "properties": {
@@ -329,6 +367,61 @@
         },
         "required": [
           "devices"
+        ],
+        "type": "object"
+      },
+      "DownloadDayStatDto": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "day": {
+            "description": "`YYYY-MM-DD`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "day",
+          "count"
+        ],
+        "type": "object"
+      },
+      "DownloadFileStatDto": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fileKey": {
+            "type": "string"
+          },
+          "lastAt": {
+            "description": "最近一次下载的 Unix 毫秒时间戳",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fileKey",
+          "count",
+          "lastAt"
+        ],
+        "type": "object"
+      },
+      "DownloadPlatformStatDto": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "platform": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "count"
         ],
         "type": "object"
       },
@@ -1988,6 +2081,53 @@
         ]
       }
     },
+    "/v1/admin/downloads": {
+      "get": {
+        "description": "口径：`/v1/download` GET 且回源 200 记一次（HEAD 预检与 206 续传不重复计数），\n同 IP+文件 3 秒去重，见 `routes::download`。",
+        "operationId": "admin_download_stats",
+        "parameters": [
+          {
+            "description": "统计窗口天数，1..365，默认 30",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminDownloadStatsResponse"
+                }
+              }
+            },
+            "description": "下载统计汇总（总数 / 按文件 / 按天 / 按平台）"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "缺少或无效管理员会话"
+          }
+        },
+        "summary": "`GET /v1/admin/downloads?days=30` — 下载统计汇总（窗口内总数 / 按文件 / 按天 / 按平台）。",
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
     "/v1/auth/device-evict-login": {
       "post": {
         "operationId": "device_evict_login",
@@ -2874,6 +3014,75 @@
         },
         "tags": [
           "Billing"
+        ]
+      }
+    },
+    "/v1/download/{key}": {
+      "get": {
+        "description": "`key` 是对象在 bucket 中的完整路径（不含 bucket 名），如\n`dl/1.2.3/XiangqiX-1.2.3-universal.dmg`。\nGET 支持转发 Range 头实现断点续传；HEAD 供下载预检（仅返回元信息）。",
+        "operationId": "download_file",
+        "parameters": [
+          {
+            "description": "OSS object key（不含 bucket），如 dl/1.2.3/XiangqiX-1.2.3-universal.dmg",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "安装包字节流"
+          },
+          "206": {
+            "description": "Range 部分内容（断点续传）"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "object key 非法"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "对象不存在"
+          },
+          "416": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Range 范围无效"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "OSS 内网下载未配置"
+          }
+        },
+        "summary": "下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。",
+        "tags": [
+          "Download"
         ]
       }
     },

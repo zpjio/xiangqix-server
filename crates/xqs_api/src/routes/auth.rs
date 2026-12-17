@@ -314,7 +314,7 @@ pub async fn logout(
 }
 
 /// Optional TCP peer. Missing `ConnectInfo` (oneshot smoke tests) does not reject the request.
-pub struct ClientPeer(Option<SocketAddr>);
+pub struct ClientPeer(pub Option<SocketAddr>);
 
 impl<S> FromRequestParts<S> for ClientPeer
 where
@@ -331,14 +331,18 @@ where
     }
 }
 
-/// Client IP for OTP rate limits.
+/// Client IP for OTP rate limits and download stats dedupe.
 ///
 /// `trust_proxy` must be set only behind Caddy. The leftmost `X-Forwarded-For`
 /// hop is client-controlled; Caddy's real client is the address it appends or sets,
 /// so the rightmost hop that parses as an IP is the one we keep. When the proxy
 /// is not trusted, forwarded headers are ignored and the TCP peer is used if the
 /// server actually saw the socket.
-fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool, peer: Option<SocketAddr>) -> String {
+pub(crate) fn extract_client_ip(
+    headers: &HeaderMap,
+    trust_proxy: bool,
+    peer: Option<SocketAddr>,
+) -> String {
     if !trust_proxy {
         return match peer {
             Some(addr) => addr.ip().to_string(),

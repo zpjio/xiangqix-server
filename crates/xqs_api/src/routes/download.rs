@@ -1,0 +1,493 @@
+//! `/v1/download/{key}` — OSS 内网流式转发下载。
+//!
+//! 客户端访问此接口时，xiangqix-server 通过 OSS **内网 endpoint** 拉取文件，
+//! 再流式转发给客户端。这样 OSS 只产生内网下行流量（免费/极低），
+//! 公网下行流量走 ECS 公网带宽（通常更便宜或已包月）。
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::StreamExt;
+use xq_sync_proto::ProblemDetails;
+
+use crate::ephemeral::EphemeralStore;
+use crate::error::ApiError;
+use crate::routes::auth::{extract_client_ip, ClientPeer};
+use crate::state::AppState;
+
+/// 同 IP+文件去重窗口（秒），与旧 Python 计数器口径一致。
+const DOWNLOAD_DEDUPE_TTL_SEC: u64 = 3;
+
+/// 下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。
+///
+/// `key` 是对象在 bucket 中的完整路径（不含 bucket 名），如
+/// `dl/1.2.3/XiangqiX-1.2.3-universal.dmg`。
+/// GET 支持转发 Range 头实现断点续传；HEAD 供下载预检（仅返回元信息）。
+#[utoipa::path(
+    get,
+    path = "/v1/download/{key}",
+    tag = "Download",
+    params((
+        "key" = String,
+        Path,
+        description = "OSS object key（不含 bucket），如 dl/1.2.3/XiangqiX-1.2.3-universal.dmg"
+    )),
+    responses(
+        (status = 200, description = "安装包字节流"),
+        (status = 206, description = "Range 部分内容（断点续传）"),
+        (status = 400, description = "object key 非法", body = ProblemDetails),
+        (status = 404, description = "对象不存在", body = ProblemDetails),
+        (status = 416, description = "Range 范围无效", body = ProblemDetails),
+        (status = 503, description = "OSS 内网下载未配置", body = ProblemDetails)
+    )
+)]
+pub async fn download_file(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    // 1. 路径安全校验
+    validate_key(&key)?;
+
+    // 2. 确认 OSS 客户端可用
+    let oss = state.oss.as_ref().ok_or_else(|| {
+        ApiError::service_unavailable("oss_not_configured", "OSS 内网下载未配置，请联系管理员")
+    })?;
+
+    // 3. Range 透传（断点续传）。OSS v1 签名不覆盖 Range，无需参与签名。
+    let range = headers.get(RANGE).and_then(|v| v.to_str().ok());
+
+    // 4. 从 OSS 拉取（内网）：HEAD 预检走 head_object，避免触发完整 GET 流
+    let oss_resp = if method == Method::HEAD {
+        oss.head_object(&key, range).await
+    } else {
+        oss.get_object(&key, range).await
+    }
+    .map_err(|e| ApiError::internal(format!("oss request network: {e}")))?;
+
+    let oss_status = oss_resp.status();
+    match oss_status.as_u16() {
+        200 | 206 => {}
+        404 => {
+            tracing::warn!(oss_key = %key, "oss object not found");
+            return Err(ApiError::not_found(
+                "oss_object_not_found",
+                "文件不存在或已下线",
+            ));
+        }
+        403 => {
+            tracing::warn!(oss_key = %key, "oss access denied");
+            return Err(ApiError::forbidden("oss_access_denied", "无权访问该对象"));
+        }
+        416 => {
+            return Err(ApiError::new(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "https://xiangqix.com/errors/range-not-satisfiable",
+                "Range Not Satisfiable",
+                "invalid_range",
+                Some("请求的文件范围无效".to_string()),
+            ));
+        }
+        other => {
+            tracing::warn!(oss_key = %key, oss_status = other, "oss request failed");
+            return Err(ApiError::internal(format!("oss returned {other}")));
+        }
+    }
+
+    // 4.5 下载统计：仅 GET 且回源 200 记一次（HEAD 预检与 206 断点续传不重复计数），
+    //     异步落库，不阻塞流式转发。
+    if method == Method::GET && oss_status == StatusCode::OK {
+        let ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+        record_download_event(state.clone(), key.clone(), &headers, ip);
+    }
+
+    // 5. 构造客户端响应头（透传 OSS 元信息）
+    let source_headers = oss_resp.headers();
+    let content_length = source_headers.get(CONTENT_LENGTH).cloned();
+    let last_modified = source_headers.get(LAST_MODIFIED).cloned();
+    let etag = source_headers.get(ETAG).cloned();
+    let accept_ranges = source_headers.get(ACCEPT_RANGES).cloned();
+    let content_range = source_headers.get(CONTENT_RANGE).cloned();
+    let content_type = source_headers
+        .get(CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static(infer_mime(&key)));
+
+    let filename = key.rsplit('/').next().unwrap_or("download");
+    let disposition_value = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        filename,
+        urlencode(filename),
+    );
+    let disposition = HeaderValue::from_str(&disposition_value)
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(CONTENT_TYPE, content_type);
+    if let Some(cl) = content_length {
+        out_headers.insert(CONTENT_LENGTH, cl);
+    }
+    if let Some(lm) = last_modified {
+        out_headers.insert(LAST_MODIFIED, lm);
+    }
+    if let Some(e) = etag {
+        out_headers.insert(ETAG, e);
+    }
+    if let Some(ar) = accept_ranges {
+        out_headers.insert(ACCEPT_RANGES, ar);
+    }
+    if let Some(cr) = content_range {
+        out_headers.insert(CONTENT_RANGE, cr);
+    }
+    out_headers.insert(CONTENT_DISPOSITION, disposition);
+
+    // 6. 响应 body：HEAD 只回元信息；GET 流式转发
+    //    OSS 中途读错时必须让流报错终止连接，而不是静默截断 —
+    //    否则客户端会把不完整的安装包当成下载成功。
+    if method == Method::HEAD {
+        return Ok((oss_status, out_headers, Body::empty()).into_response());
+    }
+
+    let stream = oss_resp.bytes_stream().map(|r| match r {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(std::io::Error::other(format!("oss stream read error: {e}"))),
+    });
+    let body = Body::from_stream(stream);
+
+    Ok((oss_status, out_headers, body).into_response())
+}
+
+/// 校验 OSS object key 安全性：拒绝 `..`、空字节、空路径。
+fn validate_key(key: &str) -> Result<(), ApiError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("empty_key", "object key 不能为空"));
+    }
+    if trimmed.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid_key",
+            "object key 含非法字符",
+        ));
+    }
+    // 拒绝任何 `..` 目录穿越片段
+    for segment in trimmed.split('/') {
+        if segment == ".." {
+            return Err(ApiError::bad_request(
+                "invalid_key",
+                "object key 含非法路径片段",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 根据文件扩展名推断 MIME type。
+fn infer_mime(key: &str) -> &'static str {
+    let ext = key
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "dmg" => "application/x-apple-diskimage",
+        "pkg" => "application/x-xar",
+        "apk" => "application/vnd.android.package-archive",
+        "ipa" => "application/octet-stream",
+        "msi" => "application/x-msdownload",
+        "exe" => "application/octet-stream",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "appimage" => "application/x-executable",
+        "7z" => "application/x-7z-compressed",
+        "deb" => "application/vnd.debian.binary-package",
+        "rpm" => "application/x-redhat-package-manager",
+        "json" => "application/json; charset=utf-8",
+        "yml" | "yaml" => "application/yaml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// 异步记录一次下载事件：3 秒同 IP+文件去重（EphemeralStore SETNX EX），
+/// 写入失败仅 warn，不影响下载。隐私：IP 只存 sha256 哈希，不落明文。
+fn record_download_event(state: AppState, key: String, headers: &HeaderMap, ip: String) {
+    let ua = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(256).collect::<String>());
+    let referer = headers
+        .get(REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let platform = infer_platform(ua.as_deref(), &key);
+    let source = infer_source(ua.as_deref(), referer.as_deref());
+
+    tokio::spawn(async move {
+        let ip_hash = crate::jwt::sha256_hex(&ip);
+
+        // 同 IP+文件 3 秒窗口去重；存储故障时放行记录（统计可用性优先于严格去重）
+        let dedupe_key = download_dedupe_key(&ip_hash, &key);
+        if !acquire_download_slot(state.ephemeral.as_ref(), &dedupe_key).await {
+            return;
+        }
+
+        let res = sqlx::query(
+            r#"
+            INSERT INTO download_events (file_key, platform, source, ip_hash, user_agent)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(&key)
+        .bind(platform)
+        .bind(source)
+        .bind(&ip_hash)
+        .bind(ua.as_deref())
+        .execute(&state.db)
+        .await;
+
+        if let Err(e) = res {
+            tracing::warn!(file_key = %key, error = %e, "record download event failed");
+        }
+    });
+}
+
+fn download_dedupe_key(ip_hash: &str, file_key: &str) -> String {
+    format!("dl:dedupe:{ip_hash}:{file_key}")
+}
+
+/// 抢占 3 秒去重窗口：首次调用放行，窗口内重复调用丢弃。
+/// EphemeralStore 故障时返回 true（宁可多记一条，不可丢统计）。
+async fn acquire_download_slot(store: &dyn EphemeralStore, dedupe_key: &str) -> bool {
+    match store
+        .set_nx_ex(dedupe_key, "1", DOWNLOAD_DEDUPE_TTL_SEC)
+        .await
+    {
+        Ok(created) => created,
+        Err(e) => {
+            tracing::warn!(error = %e, "download dedupe store unavailable");
+            true
+        }
+    }
+}
+
+/// 推断下载平台。**优先用安装包扩展名**（下载对象是安装包，扩展名是平台的最可靠信号，
+/// 且不受 UA 伪造/干扰词影响，如 iOS UA 含 "Macintosh"、Android UA 含 "Linux"）；
+/// 无已知扩展名时回退到 UA 关键词。
+fn infer_platform(ua: Option<&str>, key: &str) -> &'static str {
+    let ext = key
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "dmg" | "pkg" => return "macos",
+        "exe" | "msi" => return "windows",
+        "appimage" | "deb" | "rpm" => return "linux",
+        _ => {}
+    }
+    if let Some(ua) = ua.map(str::to_ascii_lowercase) {
+        if ua.contains("windows") {
+            return "windows";
+        }
+        if ua.contains("macintosh") || ua.contains("mac os") {
+            return "macos";
+        }
+        if ua.contains("linux") || ua.contains("x11") {
+            return "linux";
+        }
+    }
+    "other"
+}
+
+/// 下载来源：桌面端 UA 前缀标识；官网 Referer；其余为直链 other。
+fn infer_source(ua: Option<&str>, referer: Option<&str>) -> &'static str {
+    if ua
+        .map(|u| u.to_ascii_lowercase().starts_with("xiangqix-desktop"))
+        .unwrap_or(false)
+    {
+        return "desktop";
+    }
+    if referer.map(|r| r.contains("xiangqix.com")).unwrap_or(false) {
+        return "website";
+    }
+    "other"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ephemeral::MemoryStore;
+
+    #[tokio::test]
+    async fn download_dedupe_key_scopes_by_ip_and_file() {
+        let hash = crate::jwt::sha256_hex("203.0.113.7");
+        assert_eq!(
+            download_dedupe_key(&hash, "dl/1.0.0/x.dmg"),
+            format!("dl:dedupe:{hash}:dl/1.0.0/x.dmg")
+        );
+        assert_ne!(
+            download_dedupe_key(&hash, "dl/1.0.0/x.dmg"),
+            download_dedupe_key(&hash, "dl/1.0.0/x.exe")
+        );
+        assert_ne!(
+            download_dedupe_key(&hash, "dl/1.0.0/x.dmg"),
+            download_dedupe_key("other_hash", "dl/1.0.0/x.dmg")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_dedupe_window_suppresses_only_same_ip_and_file() {
+        let store = MemoryStore::new();
+        let ip = crate::jwt::sha256_hex("203.0.113.7");
+        let key = download_dedupe_key(&ip, "dl/1.0.0/x.dmg");
+
+        assert!(acquire_download_slot(&store, &key).await);
+        assert!(!acquire_download_slot(&store, &key).await);
+        // 同一 IP 换文件、同一文件换 IP 都算独立下载
+        assert!(acquire_download_slot(&store, &download_dedupe_key(&ip, "dl/1.0.0/x.exe")).await);
+        assert!(
+            acquire_download_slot(&store, &download_dedupe_key("other", "dl/1.0.0/x.dmg")).await
+        );
+        // 窗口释放后可再次计数
+        store.del(&key).await.unwrap();
+        assert!(acquire_download_slot(&store, &key).await);
+    }
+
+    #[test]
+    fn validate_key_accepts_normal() {
+        assert!(validate_key("dl/1.2.3/XiangqiX-1.2.3-universal.dmg").is_ok());
+        assert!(validate_key("releases/mac/arm64/build.zip").is_ok());
+        assert!(validate_key("xiangqix-app.tar.gz").is_ok());
+    }
+
+    #[test]
+    fn validate_key_rejects_traversal() {
+        assert!(validate_key("../../etc/passwd").is_err());
+        assert!(validate_key("releases/../../../secret").is_err());
+    }
+
+    #[test]
+    fn validate_key_rejects_null() {
+        assert!(validate_key("foo\0bar").is_err());
+    }
+
+    #[test]
+    fn validate_key_rejects_empty() {
+        assert!(validate_key("").is_err());
+        assert!(validate_key("   ").is_err());
+    }
+
+    #[test]
+    fn infer_mime_for_installers() {
+        assert_eq!(infer_mime("x.dmg"), "application/x-apple-diskimage");
+        assert_eq!(
+            infer_mime("x.apk"),
+            "application/vnd.android.package-archive"
+        );
+        assert_eq!(infer_mime("x.msi"), "application/x-msdownload");
+        assert_eq!(infer_mime("x.zip"), "application/zip");
+        assert_eq!(infer_mime("x.AppImage"), "application/x-executable");
+        assert_eq!(infer_mime("x.unknown"), "application/octet-stream");
+    }
+
+    #[test]
+    fn infer_platform_from_browser_ua() {
+        assert_eq!(
+            infer_platform(
+                Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"),
+                "dl/1.0.0/x.dmg"
+            ),
+            "macos"
+        );
+        assert_eq!(
+            infer_platform(
+                Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+                "dl/1.0.0/x.exe"
+            ),
+            "windows"
+        );
+        assert_eq!(
+            infer_platform(
+                Some("Mozilla/5.0 (X11; Linux x86_64)"),
+                "dl/1.0.0/x.AppImage"
+            ),
+            "linux"
+        );
+    }
+
+    #[test]
+    fn infer_platform_falls_back_to_file_extension_for_desktop_ua() {
+        // 桌面端自定义 UA 不含 OS 信息，按安装包扩展名推断
+        assert_eq!(
+            infer_platform(
+                Some("XiangqiX-Desktop/1.2.3"),
+                "dl/1.2.3/XiangqiX-1.2.3-universal.dmg"
+            ),
+            "macos"
+        );
+        assert_eq!(
+            infer_platform(
+                Some("XiangqiX-Desktop/1.2.3"),
+                "dl/1.2.3/XiangqiX-1.2.3-setup.exe"
+            ),
+            "windows"
+        );
+        assert_eq!(infer_platform(None, "dl/1.2.3/x.AppImage"), "linux");
+        assert_eq!(infer_platform(None, "dl/1.2.3/unknown.bin"), "other");
+    }
+
+    #[test]
+    fn infer_platform_prefers_extension_over_noisy_ua() {
+        // 扩展名是平台最可靠信号，优先于 UA（含 iOS "Macintosh"、Android "Linux" 等干扰词）
+        assert_eq!(
+            infer_platform(
+                Some("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"),
+                "dl/1.2.3/x.exe"
+            ),
+            "windows"
+        );
+        assert_eq!(
+            infer_platform(Some("Mozilla/5.0 (Linux; Android 14)"), "dl/1.2.3/x.dmg"),
+            "macos"
+        );
+    }
+
+    #[test]
+    fn infer_platform_ua_fallback_for_unknown_extension() {
+        // 无已知扩展名时回退到 UA 关键词
+        assert_eq!(
+            infer_platform(Some("Mozilla/5.0 (Windows NT 10.0)"), "dl/1.2.3/x.bin"),
+            "windows"
+        );
+        assert_eq!(
+            infer_platform(Some("Mozilla/5.0 (X11; Linux)"), "dl/1.2.3/x.unknown"),
+            "linux"
+        );
+    }
+
+    #[test]
+    fn infer_source_by_ua_prefix_and_referer() {
+        assert_eq!(
+            infer_source(Some("XiangqiX-Desktop/1.2.3"), None),
+            "desktop"
+        );
+        assert_eq!(
+            infer_source(Some("Mozilla/5.0"), Some("https://xiangqix.com/?x=1")),
+            "website"
+        );
+        assert_eq!(infer_source(None, None), "other");
+        assert_eq!(infer_source(Some("curl/8.0"), None), "other");
+    }
+}

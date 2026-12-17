@@ -60,6 +60,8 @@ use xq_sync_proto::{
         crate::routes::sync::push_mutations,
         crate::routes::sync::pull_records,
         crate::routes::sync::get_record,
+        crate::routes::download::download_file,
+        crate::routes::admin::admin_download_stats,
     ),
     components(schemas(
         EntityType,
@@ -132,6 +134,10 @@ use xq_sync_proto::{
         MetaMinClientVersions,
         MetaResponse,
         HealthResponse,
+        crate::routes::admin::AdminDownloadStatsResponse,
+        crate::routes::admin::DownloadFileStatDto,
+        crate::routes::admin::DownloadDayStatDto,
+        crate::routes::admin::DownloadPlatformStatDto,
     ))
 )]
 pub struct ApiDoc;

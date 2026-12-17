@@ -66,3 +66,12 @@
      30 3 * * * OSS_BUCKET=xiangqix-backups BACKUP_ENC_PASSPHRASE=你的强口令 /opt/xiangqix/backup-pg-oss.sh >> /var/log/xiangqix-backup.log 2>&1
      ```
    - 在 OSS 控制台设置 `pg/` 前缀 30 天过期清理规则，并每月抽样执行一次 `pg_restore` 演练。
+
+---
+
+## 三、商业化计费：DoloPay 网关部署与接入
+
+个人收款码免签约支付网关（`pay.xiangqix.com`）与 `xiangqix-server` 计费模块（0004 迁移、
+`/v1/billing/*`、`/v1/webhooks/dolopay`）的完整上线步骤见 [../dolopay/README.md](../dolopay/README.md)。
+生产密钥只需在 `.env.prod` 中填 `XQS_DOLOPAY_APP_SECRET`（其余 `XQS_DOLOPAY_*` 已预填）并
+`--force-recreate api` 重启，`XQS_AUTO_MIGRATE=true` 会自动执行 0004 迁移。

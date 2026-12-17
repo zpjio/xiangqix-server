@@ -120,6 +120,72 @@ async fn healthz_returns_200() {
 }
 
 #[tokio::test]
+async fn download_returns_503_when_oss_not_configured() {
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (status, ct, body) = send_json(
+        &app,
+        Method::GET,
+        "/v1/download/dl/1.0.0/XiangqiX-1.0.0-universal.dmg",
+        None,
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ct.as_deref(), Some("application/problem+json"));
+    let problem: ProblemDetails = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem.code, "oss_not_configured");
+}
+
+#[tokio::test]
+async fn download_head_preflight_matches_get_routing() {
+    // 官网下载前会先发 HEAD 预检：OSS 未配置时同样 503，证明 HEAD 走到同一 handler。
+    // HEAD 响应按 HTTP 语义不携带 body，只断言状态码。
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (status, ct, body) = send_json(
+        &app,
+        Method::HEAD,
+        "/v1/download/dl/1.0.0/XiangqiX-1.0.0-universal.dmg",
+        None,
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ct.as_deref(), Some("application/problem+json"));
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
+async fn download_rejects_path_traversal_key() {
+    let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/v1/download/dl/../../etc/passwd",
+        None,
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let problem: ProblemDetails = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem.code, "invalid_key");
+}
+
+#[tokio::test]
+async fn admin_downloads_requires_admin_auth() {
+    // admin_access_mode=disabled 时端点按设计返回 404；这里启用 public 模式验证
+    // 无凭证访问被 verify_admin_request 拦截为 401（不会触碰数据库）。
+    let mut cfg = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    cfg.admin_token = Some("download_stats_admin_secret_key_0123456789".to_string());
+    cfg.admin_access_mode = "public".to_string();
+    let app = build_app(cfg).unwrap();
+    let (status, _, _) = send_json(&app, Method::GET, "/v1/admin/downloads", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn readyz_returns_503_when_db_unreachable() {
     let app = build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
     let (status, ct, _) = send_json(&app, Method::GET, "/readyz", None, None).await;
@@ -1573,6 +1639,7 @@ async fn e2e_email_login_device_evict_and_delete_me() {
         wechat,
         email: email_sender,
         dolopay,
+        oss: None,
         qr_notify,
         openapi_json: openapi::openapi_value(),
     });

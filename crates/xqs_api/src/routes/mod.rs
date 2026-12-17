@@ -4,6 +4,7 @@ pub mod admin_static;
 pub mod auth;
 pub mod billing;
 pub mod content;
+pub mod download;
 pub mod messages;
 pub mod meta;
 pub mod sync;

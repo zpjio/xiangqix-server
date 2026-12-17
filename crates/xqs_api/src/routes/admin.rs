@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
-use xq_sync_proto::game_fingerprint;
+use xq_sync_proto::{game_fingerprint, ProblemDetails};
 
 use crate::config::Config;
 use crate::error::ApiError;
@@ -1680,6 +1681,169 @@ pub async fn list_audit_logs(
         .collect();
 
     Ok(Json(AdminAuditListResponse { logs }))
+}
+
+// ============================================================================
+// Admin Download Stats: /v1/download 下载次数统计
+// ============================================================================
+
+#[derive(Deserialize, IntoParams)]
+pub struct AdminDownloadStatsQuery {
+    /// 统计窗口天数，1..365，默认 30
+    pub days: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFileStatDto {
+    pub file_key: String,
+    pub count: i64,
+    /// 最近一次下载的 Unix 毫秒时间戳
+    pub last_at: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadDayStatDto {
+    /// `YYYY-MM-DD`
+    pub day: String,
+    pub count: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadPlatformStatDto {
+    pub platform: String,
+    pub count: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDownloadStatsResponse {
+    pub days: i64,
+    pub total: i64,
+    pub by_file: Vec<DownloadFileStatDto>,
+    pub by_day: Vec<DownloadDayStatDto>,
+    pub by_platform: Vec<DownloadPlatformStatDto>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/admin/downloads",
+    tag = "Admin",
+    params(AdminDownloadStatsQuery),
+    responses(
+        (status = 200, description = "下载统计汇总（总数 / 按文件 / 按天 / 按平台）", body = AdminDownloadStatsResponse),
+        (status = 401, description = "缺少或无效管理员会话", body = ProblemDetails)
+    )
+)]
+/// `GET /v1/admin/downloads?days=30` — 下载统计汇总（窗口内总数 / 按文件 / 按天 / 按平台）。
+///
+/// 口径：`/v1/download` GET 且回源 200 记一次（HEAD 预检与 206 续传不重复计数），
+/// 同 IP+文件 3 秒去重，见 `routes::download`。
+pub async fn admin_download_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminDownloadStatsQuery>,
+) -> Result<Json<AdminDownloadStatsResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let days = query.days.unwrap_or(30).clamp(1, 365);
+
+    // 统一口径：统计「完整自然日」窗口 —— 从今天 00:00（UTC）往前 N 天，
+    // 与下方补零序列 `(0..days)` 生成的第 N-1 个桶严格对齐。
+    // 用 `date_trunc('day', now())` 作为上界，避免 `now() - make_interval(days)`
+    // 按 24 小时步进导致的边界/桶数错位（那会多出一天的部分数据且桶数变 N+1）。
+    let window_start = (Utc::now().date_naive() - chrono::Duration::days(days - 1))
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc();
+
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM download_events WHERE created_at >= $1")
+            .bind(window_start)
+            .fetch_one(&state.db)
+            .await?;
+
+    let file_rows = sqlx::query(
+        r#"
+        SELECT file_key, count(*) AS cnt, max(created_at) AS last_at
+        FROM download_events
+        WHERE created_at >= $1
+        GROUP BY file_key
+        ORDER BY cnt DESC, file_key ASC
+        LIMIT 50
+        "#,
+    )
+    .bind(window_start)
+    .fetch_all(&state.db)
+    .await?;
+    let by_file: Vec<DownloadFileStatDto> = file_rows
+        .into_iter()
+        .map(|r| {
+            let last: DateTime<Utc> = r.get("last_at");
+            DownloadFileStatDto {
+                file_key: r.get("file_key"),
+                count: r.get("cnt"),
+                last_at: last.timestamp_millis(),
+            }
+        })
+        .collect();
+
+    let day_rows = sqlx::query(
+        r#"
+        SELECT to_char((created_at AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day, count(*) AS cnt
+        FROM download_events
+        WHERE created_at >= $1
+        GROUP BY 1
+        ORDER BY 1
+        "#,
+    )
+    .bind(window_start)
+    .fetch_all(&state.db)
+    .await?;
+    let day_map: std::collections::HashMap<String, i64> = day_rows
+        .into_iter()
+        .map(|r| (r.get::<String, _>("day"), r.get::<i64, _>("cnt")))
+        .collect();
+    // 补零生成连续日期序列（恰好 days 个自然日桶），前端趋势图不用处理缺口
+    let mut by_day = Vec::with_capacity(days as usize);
+    for i in (0..days).rev() {
+        let day = (Utc::now().date_naive() - chrono::Duration::days(i))
+            .format("%Y-%m-%d")
+            .to_string();
+        by_day.push(DownloadDayStatDto {
+            count: day_map.get(&day).copied().unwrap_or(0),
+            day,
+        });
+    }
+
+    let platform_rows = sqlx::query(
+        r#"
+        SELECT platform, count(*) AS cnt
+        FROM download_events
+        WHERE created_at >= $1
+        GROUP BY platform
+        ORDER BY cnt DESC
+        "#,
+    )
+    .bind(window_start)
+    .fetch_all(&state.db)
+    .await?;
+    let by_platform: Vec<DownloadPlatformStatDto> = platform_rows
+        .into_iter()
+        .map(|r| DownloadPlatformStatDto {
+            platform: r.get("platform"),
+            count: r.get("cnt"),
+        })
+        .collect();
+
+    Ok(Json(AdminDownloadStatsResponse {
+        days,
+        total,
+        by_file,
+        by_day,
+        by_platform,
+    }))
 }
 
 // ============================================================================

@@ -74,6 +74,11 @@ pub struct Config {
     pub email_otp_global_hourly_cap: u64,
     pub features: MetaFeatureFlags,
     pub min_client_versions: MetaMinClientVersions,
+    /// OSS 内网下载配置 — 全部设置后启用内网代理下载
+    pub oss_endpoint_internal: Option<String>,
+    pub oss_bucket: Option<String>,
+    pub oss_access_key_id: Option<String>,
+    pub oss_access_key_secret: Option<String>,
 }
 
 impl Default for Config {
@@ -120,6 +125,10 @@ impl Default for Config {
                 weapp: "1.0.0".to_string(),
                 h5: "1.0.0".to_string(),
             },
+            oss_endpoint_internal: None,
+            oss_bucket: None,
+            oss_access_key_id: None,
+            oss_access_key_secret: None,
         }
     }
 }
@@ -256,6 +265,11 @@ impl Config {
         if let Some(v) = env_non_empty("XQS_MIN_H5_VERSION") {
             cfg.min_client_versions.h5 = v;
         }
+
+        cfg.oss_endpoint_internal = env_non_empty("XQS_OSS_INTERNAL_ENDPOINT");
+        cfg.oss_bucket = env_non_empty("XQS_OSS_BUCKET");
+        cfg.oss_access_key_id = env_non_empty("XQS_OSS_ACCESS_KEY_ID");
+        cfg.oss_access_key_secret = env_non_empty("XQS_OSS_ACCESS_KEY_SECRET");
 
         cfg
     }

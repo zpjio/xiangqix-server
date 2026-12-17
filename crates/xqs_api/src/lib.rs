@@ -33,6 +33,7 @@ use ephemeral::build_ephemeral_store;
 use jwt::JwtKeys;
 use providers::dolopay::DoloPayClient;
 use providers::email::EmailSender;
+use providers::oss::OssClient;
 use providers::wechat::WechatClient;
 pub use state::AppState;
 
@@ -86,6 +87,21 @@ pub fn build_app(config: Config) -> Result<Router, String> {
     );
     let (qr_notify, _) = broadcast::channel(256);
 
+    let oss = match (
+        config.oss_endpoint_internal.as_deref(),
+        config.oss_bucket.as_deref(),
+        config.oss_access_key_id.as_deref(),
+        config.oss_access_key_secret.as_deref(),
+    ) {
+        (Some(ep), Some(b), Some(ak), Some(sk)) => Some(Arc::new(OssClient::new(ep, b, ak, sk)?)),
+        _ => None,
+    };
+    if oss.is_some() {
+        tracing::info!("OSS 内网下载已启用");
+    } else {
+        tracing::info!("OSS 内网下载未配置 (需同时设置 XQS_OSS_INTERNAL_ENDPOINT, XQS_OSS_BUCKET, XQS_OSS_ACCESS_KEY_ID, XQS_OSS_ACCESS_KEY_SECRET)");
+    }
+
     let state = AppState {
         config,
         db,
@@ -94,6 +110,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         wechat: Arc::new(wechat),
         email: Arc::new(email),
         dolopay: Arc::new(dolopay),
+        oss,
         qr_notify,
         openapi_json: openapi::openapi_value(),
     };
@@ -104,7 +121,8 @@ pub fn build_app(config: Config) -> Result<Router, String> {
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors(&state.config);
 
-    Router::new()
+    // 主业务路由（带 30s 超时）
+    let app_inner = Router::new()
         .route("/healthz", get(routes::meta::healthz))
         .route("/readyz", get(routes::meta::readyz))
         .route("/openapi.json", get(routes::meta::openapi_json))
@@ -244,6 +262,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/admin/audit-logs", get(routes::admin::list_audit_logs))
         .route(
+            "/v1/admin/downloads",
+            get(routes::admin::admin_download_stats),
+        )
+        .route(
             "/v1/admin/billing/orders",
             get(routes::admin::admin_list_billing_orders),
         )
@@ -312,18 +334,34 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/admin/content/puzzle-pool/{puzzle_id}",
             axum::routing::patch(routes::admin::admin_patch_puzzle_pool)
                 .delete(routes::admin::admin_delete_puzzle_pool),
-        )
-        .with_state(state)
+        );
+
+    // 主路由：带 30s 超时 + 通用 middleware
+    let app = app_inner
+        .with_state(state.clone())
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
+        .layer(cors.clone())
+        .layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
+
+    // 下载路由：大文件流式转发可能持续数分钟，不挂 30s 超时；
+    // 安装包（dmg/exe/zip）不可压缩，也不挂 Compression（gzip 会去掉
+    // Content-Length 并破坏 Range 断点续传语义）。
+    let download = Router::new()
+        .route("/v1/download/{*key}", get(routes::download::download_file))
+        .with_state(state)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(PropagateRequestIdLayer::x_request_id())
-        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
+
+    app.merge(download)
 }
 
 fn build_cors(config: &Config) -> CorsLayer {
