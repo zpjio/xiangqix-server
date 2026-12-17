@@ -46,15 +46,19 @@ impl OssClient {
         let access_key_id = access_key_id.into();
         let access_key_secret = access_key_secret.into();
 
-        // 从 endpoint URL 中提取 host 用于签名
+        // 使用 virtual-hosted style：请求 URL 与 Host 头都带 bucket 前缀
+        // （`{bucket}.{endpoint_host}`）。阿里云 OSS 内网 endpoint 对 path-style
+        // 的签名请求会返回 403，必须用 virtual-host 形式：Host 头含 bucket，
+        // CanonicalizedResource 仍为 /{bucket}/{key}。
         let parsed =
             Url::parse(&endpoint).map_err(|e| format!("invalid OSS endpoint '{endpoint}': {e}"))?;
-        let host = parsed.host_str().unwrap_or("").to_string();
-        if host.is_empty() {
+        let endpoint_host = parsed.host_str().unwrap_or("").to_string();
+        if endpoint_host.is_empty() {
             return Err(format!(
                 "cannot extract host from OSS endpoint '{endpoint}'"
             ));
         }
+        let host = format!("{bucket}.{endpoint_host}");
 
         let http = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -103,7 +107,11 @@ impl OssClient {
     /// 构造签名请求的公共部分：请求 URL（key 已编码）+ Date/Host/Authorization 头。
     /// 签名使用未编码的 object key（阿里云 OSS v1 签名规范）。
     fn signed_request(&self, method: &str, key: &str) -> (HeaderMap, String) {
-        let url = format!("{}/{}/{}", self.endpoint, self.bucket, encode_path(key));
+        // virtual-hosted style：scheme://{bucket}.{endpoint_host}/{key}
+        // （Host 头 `self.host` 已含 bucket 前缀，URL 路径不再重复 bucket）
+        let parsed = Url::parse(&self.endpoint).expect("endpoint validated in new()");
+        let scheme = parsed.scheme();
+        let url = format!("{scheme}://{}/{}", self.host, encode_path(key));
         let date = chrono::Utc::now()
             .format("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
@@ -189,8 +197,11 @@ mod tests {
         )
         .unwrap();
 
-        // 仅验证 host 提取
-        assert_eq!(client.host, "oss-cn-beijing-internal.aliyuncs.com");
+        // virtual-hosted style: Host 头含 bucket 前缀
+        assert_eq!(
+            client.host,
+            "my-bucket.oss-cn-beijing-internal.aliyuncs.com"
+        );
     }
 
     #[test]
