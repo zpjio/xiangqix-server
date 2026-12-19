@@ -1,6 +1,7 @@
 name: ci
 # Note: `crates/xqs_api` and `crates/xqs_domain` consume sibling repo `../xiangqix/crates/xq_sync_proto`.
-# `xq_sync_proto` inherits workspace metadata from `xiangqix/Cargo.toml`, so `zpjio/xiangqix` is checked out in full (shallow).
+# `xq_sync_proto` inherits workspace metadata from `xiangqix/Cargo.toml`, whose member `xq_wasm`
+# depends on `../../../xiangqix-engine`. Both sibling repos must be checked out or cargo metadata fails.
 
 on:
   push:
@@ -25,6 +26,12 @@ jobs:
         with:
           repository: zpjio/xiangqix
           path: xiangqix
+          token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: zpjio/xiangqix-engine
+          path: xiangqix-engine
           token: ${{ secrets.CROSS_REPO_TOKEN || github.token }}
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@stable
