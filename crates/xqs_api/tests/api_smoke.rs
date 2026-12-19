@@ -1640,6 +1640,7 @@ async fn e2e_email_login_device_evict_and_delete_me() {
         email: email_sender,
         dolopay,
         oss: None,
+        oss_dist: None,
         qr_notify,
         openapi_json: openapi::openapi_value(),
         download_channel: std::sync::Arc::new(tokio::sync::RwLock::new(None)),

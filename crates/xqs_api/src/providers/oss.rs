@@ -77,6 +77,11 @@ impl OssClient {
         })
     }
 
+    /// 客户端绑定的 bucket 名称（仅用于日志/排障）。
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
     /// 通过内网从 OSS GET 对象，返回原始 Response（body 为流）。
     /// `range` 原样转发客户端的 Range 头（v1 签名不覆盖 Range，无需参与签名）。
     pub async fn get_object(

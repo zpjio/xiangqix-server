@@ -24,6 +24,10 @@ use crate::state::AppState;
 /// 同 IP+文件去重窗口（秒），与旧 Python 计数器口径一致。
 const DOWNLOAD_DEDUPE_TTL_SEC: u64 = 3;
 
+/// 路由到独立分发桶（`XQS_OSS_DIST_BUCKET`，默认 `xiangqix-dist`）的 object 前缀。
+/// 未配置分发桶时回落到主桶（`XQS_OSS_BUCKET`）。
+const DIST_BUCKET_PREFIXES: &[&str] = &["xqnn/"];
+
 /// 下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。
 ///
 /// `key` 是对象在 bucket 中的完整路径（不含 bucket 名），如
@@ -69,8 +73,13 @@ pub async fn download_file(
         // 白名单未命中：不跳转，回落到 ecs 流式（若 OSS 已配置），保持老对象可下载
     }
 
-    // 2. 确认 OSS 客户端可用
-    let oss = state.oss.as_ref().ok_or_else(|| {
+    // 2. 确认 OSS 客户端可用（分发桶前缀优先走 XQS_OSS_DIST_BUCKET，未配置时回落主桶）
+    let oss = if is_dist_bucket_key(&key) {
+        state.oss_dist.as_ref().or(state.oss.as_ref())
+    } else {
+        state.oss.as_ref()
+    }
+    .ok_or_else(|| {
         ApiError::service_unavailable("oss_not_configured", "OSS 内网下载未配置，请联系管理员")
     })?;
 
@@ -87,9 +96,27 @@ pub async fn download_file(
 
     let oss_status = oss_resp.status();
     match oss_status.as_u16() {
-        200 | 206 => {}
+        200 | 206 => {
+            // 官网桶开启静态站点后，不存在的 key 会返回 200 + index.html（而非 404 XML）。
+            // 下载接口不能把 index.html 当成安装包/清单/权重转发给客户端，统一改写为 404。
+            let fallback_ct = oss_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            if is_website_html_fallback(&key, fallback_ct) {
+                tracing::warn!(
+                    oss_bucket = oss.bucket(),
+                    oss_key = %key,
+                    "oss missing object fell back to website html, returning 404"
+                );
+                return Err(ApiError::not_found(
+                    "oss_object_not_found",
+                    "文件不存在或已下线",
+                ));
+            }
+        }
         404 => {
-            tracing::warn!(oss_key = %key, "oss object not found");
+            tracing::warn!(oss_bucket = oss.bucket(), oss_key = %key, "oss object not found");
             return Err(ApiError::not_found(
                 "oss_object_not_found",
                 "文件不存在或已下线",
@@ -175,6 +202,35 @@ pub async fn download_file(
     let body = Body::from_stream(stream);
 
     Ok((oss_status, out_headers, body).into_response())
+}
+
+/// 该 key 是否应优先从分发桶（`xiangqix-dist`）读取。
+fn is_dist_bucket_key(key: &str) -> bool {
+    DIST_BUCKET_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// 判断 OSS 响应是否其实是官网桶静态站点的 index.html fallback。
+///
+/// 非 HTML 对象却返回 `text/html` 时，说明该 key 在 bucket 中并不存在。
+fn is_website_html_fallback(key: &str, content_type: Option<&str>) -> bool {
+    let ext = key
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "html" | "htm") {
+        return false;
+    }
+    let normalized = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    normalized == "text/html" || normalized == "application/xhtml+xml"
 }
 
 /// 校验 OSS object key 安全性：拒绝 `..`、空字节、空路径。
@@ -402,6 +458,46 @@ mod tests {
         // 窗口释放后可再次计数
         store.del(&key).await.unwrap();
         assert!(acquire_download_slot(&store, &key).await);
+    }
+
+    #[test]
+    fn dist_bucket_prefixes_route_xqnn_only() {
+        assert!(is_dist_bucket_key(
+            "xqnn/v6_0_small/xiangqix_v6_0_small.xqnn"
+        ));
+        assert!(is_dist_bucket_key("xqnn/v7_0/xiangqix_v7_0.xqnn"));
+        assert!(!is_dist_bucket_key("dl/1.6.0/XiangqiX.dmg"));
+        assert!(!is_dist_bucket_key("assets/v7/a.xqpack"));
+        assert!(!is_dist_bucket_key("models/manifest.json"));
+        assert!(!is_dist_bucket_key("xqnn"));
+    }
+
+    #[test]
+    fn html_fallback_detection_rejects_missing_non_html_objects() {
+        assert!(is_website_html_fallback(
+            "models/manifest.json",
+            Some("text/html; charset=utf-8")
+        ));
+        assert!(is_website_html_fallback(
+            "xqnn/v6_0_small/xiangqix_v6_0_small.xqnn",
+            Some("TEXT/HTML")
+        ));
+        assert!(is_website_html_fallback("version.json", Some("text/html")));
+        // 合法 JSON / 二进制 / 显式 HTML 对象不应误判
+        assert!(!is_website_html_fallback(
+            "models/manifest.json",
+            Some("application/json")
+        ));
+        assert!(!is_website_html_fallback(
+            "xqnn/v6.xqnn",
+            Some("application/octet-stream")
+        ));
+        assert!(!is_website_html_fallback("index.html", Some("text/html")));
+        assert!(!is_website_html_fallback(
+            "docs/page.htm",
+            Some("text/html")
+        ));
+        assert!(!is_website_html_fallback("x.dmg", None));
     }
 
     #[test]

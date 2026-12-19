@@ -96,8 +96,26 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         (Some(ep), Some(b), Some(ak), Some(sk)) => Some(Arc::new(OssClient::new(ep, b, ak, sk)?)),
         _ => None,
     };
+    let oss_dist = if oss.is_some() {
+        match (
+            config.oss_endpoint_internal.as_deref(),
+            config.oss_dist_bucket.as_deref(),
+            config.oss_access_key_id.as_deref(),
+            config.oss_access_key_secret.as_deref(),
+        ) {
+            (Some(ep), Some(b), Some(ak), Some(sk)) => {
+                Some(Arc::new(OssClient::new(ep, b, ak, sk)?))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     if oss.is_some() {
-        tracing::info!("OSS 内网下载已启用");
+        tracing::info!(
+            dist_bucket = config.oss_dist_bucket.as_deref().unwrap_or(""),
+            "OSS 内网下载已启用"
+        );
     } else {
         tracing::info!("OSS 内网下载未配置 (需同时设置 XQS_OSS_INTERNAL_ENDPOINT, XQS_OSS_BUCKET, XQS_OSS_ACCESS_KEY_ID, XQS_OSS_ACCESS_KEY_SECRET)");
     }
@@ -111,6 +129,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         email: Arc::new(email),
         dolopay: Arc::new(dolopay),
         oss,
+        oss_dist,
         qr_notify,
         openapi_json: openapi::openapi_value(),
         download_channel: Arc::new(tokio::sync::RwLock::new(None)),

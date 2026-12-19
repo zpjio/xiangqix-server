@@ -25,6 +25,8 @@ pub struct AppState {
     pub email: Arc<EmailSender>,
     pub dolopay: Arc<DoloPayClient>,
     pub oss: Option<Arc<OssClient>>,
+    /// 分发桶客户端（`xqnn/` 前缀权重等），未配置时回落到主桶。
+    pub oss_dist: Option<Arc<OssClient>>,
     pub qr_notify: broadcast::Sender<Uuid>,
     pub openapi_json: serde_json::Value,
     /// 下载通道配置缓存：`(channel, last_refresh)`；None 表示尚未加载。

@@ -77,6 +77,8 @@ pub struct Config {
     /// OSS 内网下载配置 — 全部设置后启用内网代理下载
     pub oss_endpoint_internal: Option<String>,
     pub oss_bucket: Option<String>,
+    /// 分发桶（如 `xiangqix-dist`）：`xqnn/` 前缀的引擎权重从该桶经内网读取。
+    pub oss_dist_bucket: Option<String>,
     pub oss_access_key_id: Option<String>,
     pub oss_access_key_secret: Option<String>,
 }
@@ -127,6 +129,7 @@ impl Default for Config {
             },
             oss_endpoint_internal: None,
             oss_bucket: None,
+            oss_dist_bucket: None,
             oss_access_key_id: None,
             oss_access_key_secret: None,
         }
@@ -268,6 +271,7 @@ impl Config {
 
         cfg.oss_endpoint_internal = env_non_empty("XQS_OSS_INTERNAL_ENDPOINT");
         cfg.oss_bucket = env_non_empty("XQS_OSS_BUCKET");
+        cfg.oss_dist_bucket = env_non_empty("XQS_OSS_DIST_BUCKET");
         cfg.oss_access_key_id = env_non_empty("XQS_OSS_ACCESS_KEY_ID");
         cfg.oss_access_key_secret = env_non_empty("XQS_OSS_ACCESS_KEY_SECRET");
 
