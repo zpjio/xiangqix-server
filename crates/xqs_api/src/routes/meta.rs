@@ -89,7 +89,12 @@ pub async fn v1_meta(State(state): State<AppState>) -> Json<MetaResponse> {
     })
 }
 
-/// Serves the compiled OpenAPI 3.1 contract document.
-pub async fn openapi_json(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(state.openapi_json.clone())
+/// Serves the compiled OpenAPI 3.1 contract document (gated by `XQS_EXPOSE_OPENAPI`).
+pub async fn openapi_json(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.expose_openapi {
+        return Err(ApiError::not_found("not_found", "resource not found"));
+    }
+    Ok(Json(state.openapi_json.clone()))
 }

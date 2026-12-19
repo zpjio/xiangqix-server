@@ -1,7 +1,7 @@
 //! Account profile, device session management, and entitlement inspection routes.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,16 @@ use xq_sync_proto::{
 
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
+use crate::routes::auth::{extract_client_ip, ClientPeer};
 use crate::services::auth as auth_svc;
 use crate::services::entitlements::{
     count_active_devices, count_active_games, load_effective_entitlement_pool,
 };
 use crate::state::AppState;
+
+const REDEEM_RL_WINDOW_SEC: u64 = 600;
+const REDEEM_RL_PER_USER: i64 = 10;
+const REDEEM_RL_PER_IP: i64 = 30;
 
 #[utoipa::path(
     get,
@@ -196,8 +201,38 @@ pub fn hash_redeem_code(raw: &str) -> Vec<u8> {
 pub async fn redeem_code(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
     Json(req): Json<RedeemRequest>,
 ) -> Result<Json<RedeemResponse>, ApiError> {
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let user_rl_key = format!("redeem:rl:u:{}", auth.user_id);
+    if let Ok(cnt) = state
+        .ephemeral
+        .incr_with_ttl(&user_rl_key, REDEEM_RL_WINDOW_SEC)
+        .await
+    {
+        if cnt > REDEEM_RL_PER_USER {
+            return Err(ApiError::too_many_requests(
+                "redeem_rate_limited",
+                "兑换操作过于频繁，请 10 分钟后再试",
+            ));
+        }
+    }
+    let ip_rl_key = format!("redeem:rl:ip:{client_ip}");
+    if let Ok(cnt) = state
+        .ephemeral
+        .incr_with_ttl(&ip_rl_key, REDEEM_RL_WINDOW_SEC)
+        .await
+    {
+        if cnt > REDEEM_RL_PER_IP {
+            return Err(ApiError::too_many_requests(
+                "redeem_rate_limited",
+                "当前网络兑换请求过于频繁，请稍后再试",
+            ));
+        }
+    }
+
     let normalized = normalize_redeem_code(&req.code);
     if normalized.len() < 6 || normalized.len() > 64 {
         return Err(ApiError::bad_request(

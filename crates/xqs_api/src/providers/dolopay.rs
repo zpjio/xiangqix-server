@@ -404,6 +404,20 @@ impl DoloPayClient {
             ));
         }
 
+        // 防重放：校验签名覆盖的 timestamp 须在当前时间 ±5 分钟内（兼容毫秒/秒级时间戳）。
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts_ms = if payload.timestamp < 10_000_000_000 {
+            payload.timestamp.saturating_mul(1000)
+        } else {
+            payload.timestamp
+        };
+        if (now_ms - ts_ms).abs() > 300_000 {
+            return Err(ApiError::unauthorized(
+                "expired_webhook_timestamp",
+                "DoloPay 回调时间戳已过期或偏差过大",
+            ));
+        }
+
         Ok(())
     }
 }
@@ -499,7 +513,8 @@ mod tests {
         params.insert("actualAmountYuan", "44.00".to_string());
         params.insert("remarkCode", "839201".to_string());
         params.insert("status", "PAID".to_string());
-        params.insert("timestamp", "1796112000000".to_string());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        params.insert("timestamp", now_ms.to_string());
         // Empty attach should be skipped just like DoloPay's computeCanonicalOpenApiSign.
         params.insert("attach", "".to_string());
 
@@ -516,7 +531,7 @@ mod tests {
             remark_code: "839201".to_string(),
             attach: None,
             status: "PAID".to_string(),
-            timestamp: 1_796_112_000_000,
+            timestamp: now_ms,
             sign: Some(sig.clone()),
         };
 
@@ -525,6 +540,19 @@ mod tests {
             .is_ok());
         assert!(client
             .verify_webhook(Some("xiangqix_prod"), Some("0000deadbeef"), &payload)
+            .is_err());
+
+        // Expired timestamp (>5 min) must be rejected even with a valid signature.
+        let stale_ms = now_ms - 600_000;
+        params.insert("timestamp", stale_ms.to_string());
+        let stale_sig = compute_canonical_hmac_sha256(&params, "test_secret_123456");
+        let stale_payload = DoloPayWebhookPayload {
+            timestamp: stale_ms,
+            sign: Some(stale_sig.clone()),
+            ..payload.clone()
+        };
+        assert!(client
+            .verify_webhook(Some("xiangqix_prod"), Some(&stale_sig), &stale_payload)
             .is_err());
         assert!(client
             .verify_webhook(Some("wrong_app"), Some(&sig), &payload)

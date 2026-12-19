@@ -70,6 +70,8 @@ pub struct Config {
     /// otherwise a valid `X-Real-IP`. Enable only behind Caddy. A process exposed
     /// directly to the internet must leave this false.
     pub trust_proxy: bool,
+    /// Whether `GET /openapi.json` is served. Defaults to `allow_dev_auth` in `from_env()`.
+    pub expose_openapi: bool,
     /// Cross-address ceiling for email OTP sends per rolling hour. Minimum 1.
     pub email_otp_global_hourly_cap: u64,
     pub features: MetaFeatureFlags,
@@ -117,6 +119,7 @@ impl Default for Config {
             admin_session_ttl_sec: 7200,
             admin_dist: None,
             trust_proxy: false,
+            expose_openapi: true,
             email_otp_global_hourly_cap: 300,
             features: MetaFeatureFlags {
                 sync_enabled: true,
@@ -172,6 +175,7 @@ impl Config {
         }
         cfg.allow_dev_auth = env_bool("XQS_ALLOW_DEV_AUTH", false);
         cfg.trust_proxy = env_bool("XQS_TRUST_PROXY", false);
+        cfg.expose_openapi = env_bool("XQS_EXPOSE_OPENAPI", cfg.allow_dev_auth);
         if let Some(v) = env_u64("XQS_EMAIL_OTP_HOURLY_CAP") {
             cfg.email_otp_global_hourly_cap = v.max(1);
         }

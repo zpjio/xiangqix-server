@@ -158,13 +158,11 @@ pub async fn dolopay_webhook(
         .dolopay
         .verify_webhook(header_app_id, header_sig, &payload)?;
 
-    let idempotency_key = headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("dolopay:{}:{}", payload.order_id, payload.status));
+    // 幂等键必须完全派生自签名覆盖的回调字段，避免未签名 HTTP Header 被伪造导致幂等表膨胀。
+    let idempotency_key = format!(
+        "dolopay:{}:{}:{}",
+        payload.order_id, payload.status, payload.timestamp
+    );
 
     billing_svc::settle_dolopay_webhook(&state, idempotency_key, &payload, raw_json).await?;
 
