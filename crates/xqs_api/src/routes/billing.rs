@@ -148,8 +148,8 @@ pub async fn dolopay_webhook(
     let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0);
-    let client_ip =
-        crate::routes::auth::extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let effective_trust_proxy = state.config.trust_proxy || peer.is_none();
+    let client_ip = crate::routes::auth::extract_client_ip(&headers, effective_trust_proxy, peer);
     let wh_rate_key = format!("billing:webhook:{client_ip}");
     let wh_count = state
         .ephemeral

@@ -290,7 +290,10 @@ impl DoloPayClient {
             .send()
             .await
             .map_err(|e| {
-                ApiError::service_unavailable("payment_gateway_error", format!("通知支付网关失败: {e}"))
+                ApiError::service_unavailable(
+                    "payment_gateway_error",
+                    format!("通知支付网关失败: {e}"),
+                )
             })?;
 
         let status = resp.status();
@@ -375,7 +378,7 @@ impl DoloPayClient {
             }
         };
         if let Some(len) = resp.content_length() {
-            if len as usize > MAX_QR_IMAGE_BYTES {
+            if len > MAX_QR_IMAGE_BYTES as u64 {
                 return Err(ApiError::service_unavailable(
                     "qrcode_too_large",
                     "收款码图片体积超过限制",
@@ -616,10 +619,20 @@ mod tests {
             .verify_webhook(Some("xiangqix_prod"), Some(&now_str), Some(&sig), &payload)
             .is_ok());
         assert!(client
-            .verify_webhook(Some("xiangqix_prod"), Some("9999999999999"), Some(&sig), &payload)
+            .verify_webhook(
+                Some("xiangqix_prod"),
+                Some("9999999999999"),
+                Some(&sig),
+                &payload
+            )
             .is_err());
         assert!(client
-            .verify_webhook(Some("xiangqix_prod"), Some(&now_str), Some("0000deadbeef"), &payload)
+            .verify_webhook(
+                Some("xiangqix_prod"),
+                Some(&now_str),
+                Some("0000deadbeef"),
+                &payload
+            )
             .is_err());
 
         // Expired timestamp (>5 min) must be rejected even with a valid signature.
@@ -632,7 +645,12 @@ mod tests {
             ..payload.clone()
         };
         assert!(client
-            .verify_webhook(Some("xiangqix_prod"), None, Some(&stale_sig), &stale_payload)
+            .verify_webhook(
+                Some("xiangqix_prod"),
+                None,
+                Some(&stale_sig),
+                &stale_payload
+            )
             .is_err());
         assert!(client
             .verify_webhook(Some("wrong_app"), Some(&now_str), Some(&sig), &payload)
