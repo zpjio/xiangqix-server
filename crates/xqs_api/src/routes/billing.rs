@@ -124,7 +124,12 @@ pub async fn mark_paid(
 
 /// Proxies the personal Alipay/WeChat QR code image from DoloPay so desktop/H5 can render inline.
 fn sanitize_qr_content_type(raw: &str) -> Option<&'static str> {
-    let mime = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match mime.as_str() {
         "image/png" => Some("image/png"),
         "image/jpeg" | "image/jpg" => Some("image/jpeg"),
@@ -149,7 +154,10 @@ pub async fn proxy_qrcode(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, safe_content_type)
-        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "public, max-age=300")
         .body(Body::from(bytes))

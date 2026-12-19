@@ -326,9 +326,18 @@ mod tests {
         let uid = Uuid::new_v4();
         let sid = Uuid::new_v4();
         let lease = keys
-            .sign_entitlement_lease(uid, sid, "pro_yearly", Some(1_800_000_000_000), true, 1_700_000_000)
+            .sign_entitlement_lease(
+                uid,
+                sid,
+                "pro_yearly",
+                Some(1_800_000_000_000),
+                true,
+                1_700_000_000,
+            )
             .unwrap();
-        let claims = keys.verify_entitlement_lease(&lease, 1_700_000_100).unwrap();
+        let claims = keys
+            .verify_entitlement_lease(&lease, 1_700_000_100)
+            .unwrap();
         assert_eq!(claims.sub, uid);
         assert_eq!(claims.sid, sid);
         assert_eq!(claims.plan_code, "pro_yearly");
@@ -343,7 +352,9 @@ mod tests {
 
         // Access token cannot be substituted for an entitlement lease and vice versa.
         let access = keys.sign_access_token(uid, sid, 1_700_000_000).unwrap();
-        assert!(keys.verify_entitlement_lease(&access, 1_700_000_100).is_err());
+        assert!(keys
+            .verify_entitlement_lease(&access, 1_700_000_100)
+            .is_err());
         assert!(keys.verify_access_token(&lease, 1_700_000_100).is_err());
     }
 
