@@ -11,12 +11,17 @@ pub mod routes;
 pub mod services;
 pub mod state;
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::DefaultBodyLimit;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::header::{
+    HeaderName, AUTHORIZATION, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use sqlx::postgres::PgPoolOptions;
@@ -283,7 +288,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/audit-logs", get(routes::admin::list_audit_logs))
         .route(
             "/v1/admin/downloads",
-            get(routes::admin::admin_download_stats),
+            get(routes::download_stats::admin_download_stats),
         )
         .route(
             "/v1/admin/download-channel",
@@ -361,8 +366,12 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(routes::admin::admin_delete_puzzle_pool),
         );
 
-    // 主路由：带 30s 超时 + 通用 middleware
+    // 主路由：带 30s 超时 + 管理端 IP/会话防伪造护栏 + 通用安全头
     let app = app_inner
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_security_middleware,
+        ))
         .with_state(state.clone())
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(CompressionLayer::new())
@@ -373,6 +382,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors.clone())
         .layer(TraceLayer::new_for_http())
         .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
 
     // 下载路由：大文件流式转发可能持续数分钟，不挂 30s 超时；
@@ -384,9 +394,141 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
 
     app.merge(download)
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    resp
+}
+
+/// 管理端路由防 IP 伪造与会话护栏：
+/// 1. 统一按 `trust_proxy` + TCP `ConnectInfo` 提取可信客户端 IP，覆写 `x-real-ip` 并剥离
+///    `x-forwarded-for`，杜绝客户端伪造代理头绕过 `loopback`、暴力锁定或污染审计日志；
+/// 2. `adm_*` 会话绑定登录 IP，非法/过期会话探测同样计入 IP 锁定计数。
+async fn admin_security_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let is_admin_path = path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/v1/admin"
+        || path.starts_with("/v1/admin/");
+    if !is_admin_path {
+        return next.run(req).await;
+    }
+
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+
+    // 生产环境始终带有 TCP peer（`into_make_service_with_connect_info`）；
+    // 仅在无 peer 的 oneshot 单元测试中兼容直接注入的 x-real-ip 头。
+    let effective_trust_proxy = state.config.trust_proxy || peer.is_none();
+    let real_ip = routes::auth::extract_client_ip(req.headers(), effective_trust_proxy, peer);
+
+    // 强制覆写代理头，确保下游 admin.rs 始终看到经过信任链校验的真实 IP。
+    let x_real_ip = HeaderName::from_static("x-real-ip");
+    let x_fwd_for = HeaderName::from_static("x-forwarded-for");
+    req.headers_mut().remove(&x_fwd_for);
+    if let Ok(val) = HeaderValue::from_str(&real_ip) {
+        req.headers_mut().insert(x_real_ip, val);
+    } else {
+        req.headers_mut().remove(&x_real_ip);
+    }
+
+    if state.config.admin_access_mode == "loopback" {
+        let is_loopback = real_ip.parse::<IpAddr>().is_ok_and(|a| a.is_loopback());
+        if !is_loopback {
+            return error::ApiError::not_found("not_found", "resource not found").into_response();
+        }
+    }
+
+    // 对非登录管理接口校验 `adm_*` 会话 IP 绑定并对无效会话探测计入防爆破锁定。
+    if path.starts_with("/v1/admin/") && path != "/v1/admin/login" {
+        let token_candidate = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            })
+            .map(str::trim)
+            .or_else(|| {
+                req.headers()
+                    .get("x-admin-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+            })
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if let Some(tok) = token_candidate.as_deref().filter(|t| t.starts_with("adm_")) {
+            let fail_key = format!("admin:fail:{real_ip}");
+            let fails = state
+                .ephemeral
+                .get(&fail_key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if fails >= 5 {
+                return error::ApiError::too_many_requests(
+                    "admin_ip_locked",
+                    "管理端登录失败次数过多，当前 IP 已自动锁定 30 分钟",
+                )
+                .into_response();
+            }
+
+            let sess_key = format!("admin:sess:{}", jwt::sha256_hex(tok));
+            match state.ephemeral.get(&sess_key).await.ok().flatten() {
+                Some(bound_ip) if bound_ip != real_ip => {
+                    return error::ApiError::unauthorized(
+                        "admin_session_ip_mismatch",
+                        "管理端会话 IP 变更，请重新登录",
+                    )
+                    .into_response();
+                }
+                None => {
+                    let count = state
+                        .ephemeral
+                        .incr_with_ttl(&fail_key, 1800)
+                        .await
+                        .unwrap_or(1);
+                    if count >= 5 {
+                        return error::ApiError::too_many_requests(
+                            "admin_ip_locked",
+                            "管理端连续验证失败 5 次，当前 IP 已锁定 30 分钟",
+                        )
+                        .into_response();
+                    }
+                    return error::ApiError::unauthorized(
+                        "admin_session_expired",
+                        "管理端会话已过期，请重新登录",
+                    )
+                    .into_response();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
 fn build_cors(config: &Config) -> CorsLayer {

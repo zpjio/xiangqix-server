@@ -7,6 +7,7 @@
 //! `/v1/admin/download-channel` 读写通道配置；`/v1/download/{*key}`
 //! 在 cdn 模式下生成带阿里云 URL 鉴权签名的 302 跳转，把流量切到 CDN。
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -15,7 +16,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use md5::Digest;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::Row;
 use utoipa::ToSchema;
 
@@ -158,13 +161,46 @@ async fn load_from_db(db: &sqlx::PgPool) -> Option<DownloadChannel> {
 /// 阿里云 CDN URL 鉴权（A 型）：`md5(相对路径 + "-" + 时间戳 + "-" + 随机 + "-" + 0 + "-" + 密钥)`。
 /// 返回可直接拼接到 cdn_base 后面的 query 参数 `?auth_key=<timestamp>-<rand>-<uid>-<md5>`。
 /// 参考阿里云「URL 鉴权」A 型算法（TypeA）。
-pub fn aliyun_cdn_sign(path: &str, key: &str, ttl_sec: u64, now: u64) -> String {
+pub fn aliyun_cdn_sign_with_rand(
+    path: &str,
+    key: &str,
+    ttl_sec: u64,
+    now: u64,
+    rand_nonce: &str,
+) -> String {
     let timestamp = now + ttl_sec;
-    let rand = "0"; // 随机串可简化，保留 0
     let uid = "0";
-    let sign_str = format!("{path}-{timestamp}-{rand}-{uid}-{key}");
+    let sign_str = format!("{path}-{timestamp}-{rand_nonce}-{uid}-{key}");
     let md5 = format!("{:x}", md5::Md5::digest(sign_str.as_bytes()));
-    format!("{timestamp}-{rand}-{uid}-{md5}")
+    format!("{timestamp}-{rand_nonce}-{uid}-{md5}")
+}
+
+/// 兼容旧调用的确定性签名入口（`rand = "0"`）。
+pub fn aliyun_cdn_sign(path: &str, key: &str, ttl_sec: u64, now: u64) -> String {
+    aliyun_cdn_sign_with_rand(path, key, ttl_sec, now, "0")
+}
+
+fn validate_cdn_base(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        ApiError::bad_request("invalid_cdn_base", "cdnBase 必须是合法的 https:// 域名地址")
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ApiError::bad_request(
+            "invalid_cdn_base",
+            "cdnBase 必须为不含查询参数与凭据的 https:// 域名",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// 构造 302 跳转响应（cdn 模式），并加 Cache-Control: no-store 保证切换即时生效。
@@ -181,7 +217,10 @@ pub fn build_cdn_redirect(channel: &DownloadChannel, key: &str) -> Result<Respon
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let auth = aliyun_cdn_sign(&path, key, CDN_SIGN_TTL_SEC, now);
+        let mut nonce = [0u8; 8];
+        rand::thread_rng().fill(&mut nonce);
+        let rand_hex = hex::encode(nonce);
+        let auth = aliyun_cdn_sign_with_rand(&path, key, CDN_SIGN_TTL_SEC, now, &rand_hex);
         location.push_str(&format!("?auth_key={auth}"));
     }
 
@@ -263,7 +302,7 @@ pub async fn update_download_channel(
     headers: HeaderMap,
     Json(req): Json<UpdateDownloadChannelRequest>,
 ) -> Result<Json<DownloadChannelDto>, ApiError> {
-    let _ip = verify_admin_request(&state, &headers).await?;
+    let ip = verify_admin_request(&state, &headers).await?;
 
     if let Some(mode) = req.mode.as_deref() {
         if mode != "ecs" && mode != "cdn" {
@@ -274,10 +313,24 @@ pub async fn update_download_channel(
         }
     }
 
+    let validated_cdn_base = match req.cdn_base.as_deref() {
+        Some(raw) => Some(validate_cdn_base(raw)?),
+        None => None,
+    };
+
     // 读当前配置，做部分更新
     let current = DownloadChannel::load(&state).await;
+    let prev_mode = current.mode.clone();
+    let auth_key_a_updated = req.cdn_auth_key_a.is_some();
+    let auth_key_b_updated = req.cdn_auth_key_b.is_some();
     let mode = req.mode.unwrap_or(current.mode);
-    let cdn_base = req.cdn_base.unwrap_or(current.cdn_base);
+    let cdn_base = validated_cdn_base.unwrap_or(current.cdn_base);
+    if mode == "cdn" && cdn_base.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_cdn_base",
+            "启用 CDN 模式前必须配置合法的 https:// CDN 域名",
+        ));
+    }
     let cdn_auth_key_a = req
         .cdn_auth_key_a
         .unwrap_or(current.cdn_auth_key_a.unwrap_or_default());
@@ -303,6 +356,27 @@ pub async fn update_download_channel(
     // 立即失效缓存，切换即时生效
     let mut guard = state.download_channel.write().await;
     *guard = None;
+    drop(guard);
+
+    let detail = json!({
+        "clientIp": ip,
+        "prevMode": prev_mode,
+        "mode": mode,
+        "cdnBase": cdn_base,
+        "authKeyAUpdated": auth_key_a_updated,
+        "authKeyBUpdated": auth_key_b_updated,
+    });
+    let valid_ip = ip.parse::<IpAddr>().ok().map(|a| a.to_string());
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO audit_log (user_id, actor, action, detail, ip)
+        VALUES (NULL, 'admin', 'admin.download_channel.update', $1, NULLIF($2, '')::inet)
+        "#,
+    )
+    .bind(detail)
+    .bind(valid_ip.unwrap_or_default())
+    .execute(&state.db)
+    .await;
 
     let updated = DownloadChannel {
         mode,
