@@ -39,7 +39,9 @@ const DIST_BUCKET_PREFIXES: &[&str] = &["xqnn/"];
 /// `assets/` 存放公开分发的加密引擎资产（`.xqpack`）与资产清单（`manifest.json`），
 /// 客户端按 `engine-net.json` 钉扎的 SHA-256 校验后使用，必须可经代理下载。
 const ALLOWED_KEY_PREFIXES: &[&str] = &["dl/", "xqnn/", "models/", "assets/"];
-const ALLOWED_EXACT_KEYS: &[&str] = &["version.json"];
+/// `latest.json` 是 tauri-plugin-updater 的唯一 endpoint（`tauri.conf.json`），
+/// 与 `version.json` 一样放在 OSS 桶根，必须经代理可读，否则一键更新 400。
+const ALLOWED_EXACT_KEYS: &[&str] = &["version.json", "latest.json"];
 
 /// 下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。
 ///
@@ -616,6 +618,8 @@ mod tests {
         assert!(validate_key("xqnn/v6_0/model.xqnn").is_ok());
         assert!(validate_key("models/manifest.json").is_ok());
         assert!(validate_key("version.json").is_ok());
+        // updater 唯一 endpoint：latest.json 必须经代理可读。
+        assert!(validate_key("latest.json").is_ok());
     }
 
     #[test]
