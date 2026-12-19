@@ -18,6 +18,25 @@ pub struct Claims {
     pub exp: i64,
 }
 
+/// Default TTL for Ed25519-signed desktop entitlement leases (24 hours).
+pub const ENTITLEMENT_LEASE_TTL_SEC: i64 = 86_400;
+
+/// Signed entitlement lease payload verified offline/online by the desktop client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntitlementLeaseClaims {
+    pub iss: String,
+    pub sub: Uuid,
+    pub sid: Uuid,
+    pub plan_code: String,
+    pub expires_at: Option<i64>,
+    pub link_auto_play: bool,
+    pub ai_coach: bool,
+    pub live_broadcast: bool,
+    pub iat: i64,
+    pub exp: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct JwtHeader {
     alg: String,
@@ -141,6 +160,102 @@ impl JwtKeys {
         }
         Ok(claims)
     }
+
+    /// Returns the 32-byte Ed25519 verifying key encoded as 64 lowercase hex characters.
+    /// Desktop release builds embed this value as `XIANGQIX_ENTITLEMENT_PUBKEY_HEX`.
+    pub fn verifying_key_hex(&self) -> String {
+        hex::encode(self.verifying.as_bytes())
+    }
+
+    /// Signs a short-lived Ed25519 entitlement lease (`typ = "XQ-ENT"`) so desktop clients
+    /// can cryptographically verify paid capabilities (Link auto-play, AI Coach, Live Broadcast).
+    pub fn sign_entitlement_lease(
+        &self,
+        user_id: Uuid,
+        session_id: Uuid,
+        plan_code: &str,
+        plan_expires_at_ms: Option<i64>,
+        link_auto_play: bool,
+        now_sec: i64,
+    ) -> Result<String, String> {
+        let header = JwtHeader {
+            alg: "EdDSA".to_string(),
+            typ: "XQ-ENT".to_string(),
+            kid: self.kid.clone(),
+        };
+        let ai_coach = !plan_code.is_empty() && plan_code != "free";
+        let claims = EntitlementLeaseClaims {
+            iss: self.issuer.clone(),
+            sub: user_id,
+            sid: session_id,
+            plan_code: plan_code.to_string(),
+            expires_at: plan_expires_at_ms,
+            link_auto_play,
+            ai_coach,
+            live_broadcast: link_auto_play,
+            iat: now_sec,
+            exp: now_sec.saturating_add(ENTITLEMENT_LEASE_TTL_SEC),
+        };
+
+        let header_b64 = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&header).map_err(|e| format!("encode lease header: {e}"))?);
+        let claims_b64 = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).map_err(|e| format!("encode lease claims: {e}"))?);
+        let signing_input = format!("{header_b64}.{claims_b64}");
+        let sig = self.signing.sign(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+
+    pub fn verify_entitlement_lease(
+        &self,
+        token: &str,
+        now_sec: i64,
+    ) -> Result<EntitlementLeaseClaims, String> {
+        let mut parts = token.split('.');
+        let header_b64 = parts.next().ok_or("malformed entitlement lease")?;
+        let claims_b64 = parts.next().ok_or("malformed entitlement lease")?;
+        let sig_b64 = parts.next().ok_or("malformed entitlement lease")?;
+        if parts.next().is_some() {
+            return Err("malformed entitlement lease".to_string());
+        }
+
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|_| "invalid lease header base64".to_string())?;
+        let header: JwtHeader = serde_json::from_slice(&header_bytes)
+            .map_err(|_| "invalid lease header json".to_string())?;
+        if header.alg != "EdDSA" || header.typ != "XQ-ENT" {
+            return Err("unsupported lease alg or typ".to_string());
+        }
+
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| "invalid lease signature base64".to_string())?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "invalid Ed25519 signature length".to_string())?;
+        let sig = Signature::from_bytes(&sig_arr);
+
+        let signing_input = format!("{header_b64}.{claims_b64}");
+        self.verifying
+            .verify(signing_input.as_bytes(), &sig)
+            .map_err(|_| "invalid entitlement lease signature".to_string())?;
+
+        let claims_bytes = URL_SAFE_NO_PAD
+            .decode(claims_b64)
+            .map_err(|_| "invalid lease claims base64".to_string())?;
+        let claims: EntitlementLeaseClaims = serde_json::from_slice(&claims_bytes)
+            .map_err(|_| "invalid lease claims json".to_string())?;
+
+        if claims.iss != self.issuer {
+            return Err("invalid entitlement lease issuer".to_string());
+        }
+        if claims.exp <= now_sec {
+            return Err("entitlement lease expired".to_string());
+        }
+        Ok(claims)
+    }
 }
 
 /// Mints a 256-bit opaque refresh token (`xqr_...`) and its SHA-256 hash.
@@ -200,6 +315,47 @@ mod tests {
         assert!(other_keys
             .verify_access_token(&token, 1_700_000_100)
             .is_err());
+    }
+
+    #[test]
+    fn entitlement_lease_sign_verify_and_type_separation() {
+        let seed_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let keys = JwtKeys::from_hex_seed(seed_hex, "xiangqix-server".to_string(), 900).unwrap();
+        assert_eq!(keys.verifying_key_hex().len(), 64);
+
+        let uid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let lease = keys
+            .sign_entitlement_lease(
+                uid,
+                sid,
+                "pro_yearly",
+                Some(1_800_000_000_000),
+                true,
+                1_700_000_000,
+            )
+            .unwrap();
+        let claims = keys
+            .verify_entitlement_lease(&lease, 1_700_000_100)
+            .unwrap();
+        assert_eq!(claims.sub, uid);
+        assert_eq!(claims.sid, sid);
+        assert_eq!(claims.plan_code, "pro_yearly");
+        assert!(claims.ai_coach);
+        assert!(claims.link_auto_play);
+        assert!(claims.live_broadcast);
+
+        // Expired lease is rejected.
+        assert!(keys
+            .verify_entitlement_lease(&lease, 1_700_000_000 + ENTITLEMENT_LEASE_TTL_SEC)
+            .is_err());
+
+        // Access token cannot be substituted for an entitlement lease and vice versa.
+        let access = keys.sign_access_token(uid, sid, 1_700_000_000).unwrap();
+        assert!(keys
+            .verify_entitlement_lease(&access, 1_700_000_100)
+            .is_err());
+        assert!(keys.verify_access_token(&lease, 1_700_000_100).is_err());
     }
 
     #[test]

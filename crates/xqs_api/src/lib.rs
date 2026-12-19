@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::header::{
-    HeaderName, AUTHORIZATION, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    HeaderName, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -401,6 +402,16 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let is_sensitive = path.starts_with("/v1/auth/")
+        || path == "/v1/me"
+        || path.starts_with("/v1/me/")
+        || path.starts_with("/v1/billing/")
+        || path == "/v1/redeem"
+        || path == "/v1/admin"
+        || path.starts_with("/v1/admin/")
+        || path == "/admin"
+        || path.starts_with("/admin/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -409,6 +420,14 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers
         .entry(REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    if is_sensitive {
+        headers
+            .entry(CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    }
     resp
 }
 

@@ -123,16 +123,42 @@ pub async fn mark_paid(
 }
 
 /// Proxies the personal Alipay/WeChat QR code image from DoloPay so desktop/H5 can render inline.
+fn sanitize_qr_content_type(raw: &str) -> Option<&'static str> {
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
 pub async fn proxy_qrcode(
     State(state): State<AppState>,
     Path(channel_str): Path<String>,
 ) -> Result<Response, ApiError> {
     let channel = BillingChannel::from_str(&channel_str)
         .map_err(|_| ApiError::bad_request("invalid_channel", "不支持的支付渠道"))?;
-    let (bytes, content_type) = state.dolopay.fetch_qrcode_image(channel).await?;
+    let (bytes, raw_content_type) = state.dolopay.fetch_qrcode_image(channel).await?;
+    let safe_content_type = sanitize_qr_content_type(&raw_content_type).ok_or_else(|| {
+        ApiError::internal(format!(
+            "upstream qr returned unsupported content-type: {raw_content_type}"
+        ))
+    })?;
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, safe_content_type)
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "public, max-age=300")
         .body(Body::from(bytes))
         .map_err(|e| ApiError::internal(format!("build qr response failed: {e}")))

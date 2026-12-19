@@ -1,6 +1,7 @@
 //! Account profile, device session management, and entitlement inspection routes.
 
 use axum::extract::{Path, State};
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
@@ -27,6 +28,9 @@ use crate::state::AppState;
 const REDEEM_RL_WINDOW_SEC: u64 = 600;
 const REDEEM_RL_PER_USER: i64 = 10;
 const REDEEM_RL_PER_IP: i64 = 30;
+
+pub const ENTITLEMENT_TOKEN_HEADER: HeaderName =
+    HeaderName::from_static("x-xiangqix-entitlement-token");
 
 #[utoipa::path(
     get,
@@ -145,7 +149,7 @@ pub async fn delete_device(
 pub async fn get_entitlements(
     State(state): State<AppState>,
     auth: AuthUser,
-) -> Result<Json<EntitlementsResponse>, ApiError> {
+) -> Result<(HeaderMap, Json<EntitlementsResponse>), ApiError> {
     let now = Utc::now();
     let eff = load_effective_entitlement_pool(&state.db, auth.user_id, now).await?;
     let synced_games = count_active_games(&state.db, auth.user_id).await?;
@@ -161,17 +165,35 @@ pub async fn get_entitlements(
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
 
-    Ok(Json(EntitlementsResponse {
-        plan_code: eff.plan_code,
-        plan_name: eff.plan_name,
-        expires_at: eff.expires_at.map(|dt| dt.timestamp_millis()),
-        features: PlanFeaturesDto::from(&eff.features),
-        usage: UsageDto {
-            synced_games,
-            active_devices,
-            vision_used_today,
-        },
-    }))
+    let expires_at_ms = eff.expires_at.map(|dt| dt.timestamp_millis());
+    let mut headers = HeaderMap::new();
+    if let Ok(lease) = state.jwt.sign_entitlement_lease(
+        auth.user_id,
+        auth.session_id,
+        &eff.plan_code,
+        expires_at_ms,
+        eff.features.link_auto_play,
+        now.timestamp(),
+    ) {
+        if let Ok(hv) = HeaderValue::from_str(&lease) {
+            headers.insert(ENTITLEMENT_TOKEN_HEADER, hv);
+        }
+    }
+
+    Ok((
+        headers,
+        Json(EntitlementsResponse {
+            plan_code: eff.plan_code,
+            plan_name: eff.plan_name,
+            expires_at: expires_at_ms,
+            features: PlanFeaturesDto::from(&eff.features),
+            usage: UsageDto {
+                synced_games,
+                active_devices,
+                vision_used_today,
+            },
+        }),
+    ))
 }
 
 pub fn normalize_redeem_code(raw: &str) -> String {
