@@ -212,7 +212,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/webhooks/dolopay",
-            post(routes::billing::dolopay_webhook),
+            post(routes::billing::dolopay_webhook).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/v1/messages", get(routes::messages::list_messages))
         .route(

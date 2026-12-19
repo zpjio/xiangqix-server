@@ -24,6 +24,15 @@ struct CachedQrImage {
 }
 
 const QR_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_QR_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Validates DoloPay order IDs before persisting or interpolating into URL paths.
+pub fn is_valid_provider_order_id(id: &str) -> bool {
+    (4..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 #[derive(Clone)]
 pub struct DoloPayClient {
@@ -134,6 +143,7 @@ impl DoloPayClient {
     ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build reqwest client");
         Self {
@@ -235,6 +245,12 @@ impl DoloPayClient {
         let data = env.data.ok_or_else(|| {
             ApiError::service_unavailable("payment_gateway_error", "支付网关未返回订单数据")
         })?;
+        if !is_valid_provider_order_id(&data.order_id) {
+            return Err(ApiError::service_unavailable(
+                "payment_gateway_error",
+                "支付网关返回了非法格式的订单号",
+            ));
+        }
 
         Ok(DoloPayCreatedOrder {
             order_id: data.order_id,
@@ -250,11 +266,32 @@ impl DoloPayClient {
         &self,
         provider_order_id: &str,
     ) -> Result<DoloPayMarkPaidResult, ApiError> {
-        let (base_url, _, _) = self.require_creds()?;
+        if !is_valid_provider_order_id(provider_order_id) {
+            return Err(ApiError::bad_request(
+                "invalid_provider_order_id",
+                "支付网关订单号格式无效",
+            ));
+        }
+        let (base_url, app_id, app_secret) = self.require_creds()?;
+        let ts_ms = chrono::Utc::now().timestamp_millis();
+        let mut sign_params = BTreeMap::new();
+        sign_params.insert("appId", app_id.to_string());
+        sign_params.insert("orderId", provider_order_id.to_string());
+        sign_params.insert("timestamp", ts_ms.to_string());
+        let sig = compute_canonical_hmac_sha256(&sign_params, app_secret);
+
         let url = format!("{base_url}/api/v1/orders/{provider_order_id}/mark-paid");
-        let resp = self.http.post(&url).send().await.map_err(|e| {
-            ApiError::service_unavailable("payment_gateway_error", format!("通知支付网关失败: {e}"))
-        })?;
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-DoloPay-App-Id", app_id)
+            .header("X-DoloPay-Timestamp", ts_ms.to_string())
+            .header("X-DoloPay-Signature", sig)
+            .send()
+            .await
+            .map_err(|e| {
+                ApiError::service_unavailable("payment_gateway_error", format!("通知支付网关失败: {e}"))
+            })?;
 
         let status = resp.status();
         let env: DoloPayApiEnvelope<DoloPayMarkPaidData> = resp.json().await.map_err(|e| {
@@ -318,12 +355,33 @@ impl DoloPayClient {
             ));
         }
 
-        let content_type = resp
+        let raw_content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("image/png")
-            .to_string();
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let content_type = match raw_content_type.as_str() {
+            "image/png" | "image/jpeg" | "image/webp" => raw_content_type,
+            _ => {
+                return Err(ApiError::service_unavailable(
+                    "invalid_qrcode_content_type",
+                    "支付网关返回了非图片格式的收款码响应",
+                ));
+            }
+        };
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_QR_IMAGE_BYTES {
+                return Err(ApiError::service_unavailable(
+                    "qrcode_too_large",
+                    "收款码图片体积超过限制",
+                ));
+            }
+        }
         let bytes = resp
             .bytes()
             .await
@@ -334,6 +392,12 @@ impl DoloPayClient {
                 )
             })?
             .to_vec();
+        if bytes.is_empty() || bytes.len() > MAX_QR_IMAGE_BYTES {
+            return Err(ApiError::service_unavailable(
+                "qrcode_too_large",
+                "收款码图片大小异常",
+            ));
+        }
 
         {
             let mut guard = self.qr_cache.write().await;
@@ -350,10 +414,11 @@ impl DoloPayClient {
         Ok((bytes, content_type))
     }
 
-    /// Verifies an incoming `DOLOPAY_REST_V1` webhook signature and appId.
+    /// Verifies an incoming `DOLOPAY_REST_V1` webhook signature, timestamp consistency, and appId.
     pub fn verify_webhook(
         &self,
         header_app_id: Option<&str>,
+        header_timestamp: Option<&str>,
         header_signature: Option<&str>,
         payload: &DoloPayWebhookPayload,
     ) -> Result<(), ApiError> {
@@ -364,6 +429,17 @@ impl DoloPayClient {
                 return Err(ApiError::unauthorized(
                     "invalid_webhook_app_id",
                     "DoloPay AppID 不匹配",
+                ));
+            }
+        }
+        if let Some(h_ts) = header_timestamp {
+            let parsed_ts = h_ts.trim().parse::<i64>().map_err(|_| {
+                ApiError::unauthorized("invalid_webhook_timestamp", "回调时间戳请求头格式无效")
+            })?;
+            if parsed_ts != payload.timestamp {
+                return Err(ApiError::unauthorized(
+                    "mismatched_webhook_timestamp",
+                    "回调时间戳请求头与载荷不一致",
                 ));
             }
         }
@@ -535,11 +611,15 @@ mod tests {
             sign: Some(sig.clone()),
         };
 
+        let now_str = now_ms.to_string();
         assert!(client
-            .verify_webhook(Some("xiangqix_prod"), Some(&sig), &payload)
+            .verify_webhook(Some("xiangqix_prod"), Some(&now_str), Some(&sig), &payload)
             .is_ok());
         assert!(client
-            .verify_webhook(Some("xiangqix_prod"), Some("0000deadbeef"), &payload)
+            .verify_webhook(Some("xiangqix_prod"), Some("9999999999999"), Some(&sig), &payload)
+            .is_err());
+        assert!(client
+            .verify_webhook(Some("xiangqix_prod"), Some(&now_str), Some("0000deadbeef"), &payload)
             .is_err());
 
         // Expired timestamp (>5 min) must be rejected even with a valid signature.
@@ -552,10 +632,19 @@ mod tests {
             ..payload.clone()
         };
         assert!(client
-            .verify_webhook(Some("xiangqix_prod"), Some(&stale_sig), &stale_payload)
+            .verify_webhook(Some("xiangqix_prod"), None, Some(&stale_sig), &stale_payload)
             .is_err());
         assert!(client
-            .verify_webhook(Some("wrong_app"), Some(&sig), &payload)
+            .verify_webhook(Some("wrong_app"), Some(&now_str), Some(&sig), &payload)
             .is_err());
+    }
+
+    #[test]
+    fn provider_order_id_validator_blocks_path_traversal() {
+        assert!(is_valid_provider_order_id("DP12345678ABCD"));
+        assert!(is_valid_provider_order_id("order_2026-01"));
+        assert!(!is_valid_provider_order_id("../admin/state"));
+        assert!(!is_valid_provider_order_id("DP123/mark-paid"));
+        assert!(!is_valid_provider_order_id("abc"));
     }
 }
