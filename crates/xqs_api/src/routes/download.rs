@@ -36,7 +36,9 @@ const CDN_EXISTS_CACHE_TTL_SEC: u64 = 300;
 const DIST_BUCKET_PREFIXES: &[&str] = &["xqnn/"];
 
 /// 允许通过 `/v1/download/{*key}` 访问的公开对象前缀白名单（防止读取桶内其他对象）。
-const ALLOWED_KEY_PREFIXES: &[&str] = &["dl/", "xqnn/", "models/"];
+/// `assets/` 存放公开分发的加密引擎资产（`.xqpack`）与资产清单（`manifest.json`），
+/// 客户端按 `engine-net.json` 钉扎的 SHA-256 校验后使用，必须可经代理下载。
+const ALLOWED_KEY_PREFIXES: &[&str] = &["dl/", "xqnn/", "models/", "assets/"];
 const ALLOWED_EXACT_KEYS: &[&str] = &["version.json"];
 
 /// 下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。
@@ -614,6 +616,15 @@ mod tests {
         assert!(validate_key("xqnn/v6_0/model.xqnn").is_ok());
         assert!(validate_key("models/manifest.json").is_ok());
         assert!(validate_key("version.json").is_ok());
+    }
+
+    #[test]
+    fn validate_key_accepts_public_asset_prefix() {
+        // 公开分发的加密引擎资产与资产清单：engine-net.json / asset_catalog 依赖此前缀。
+        assert!(validate_key("assets/v7/xiangqix_v7_0.xqpack").is_ok());
+        assert!(validate_key("assets/v7/xiangqix_book_v7.xqpack").is_ok());
+        assert!(validate_key("assets/v7/xiangqix_tb_v7.xqpack").is_ok());
+        assert!(validate_key("assets/manifest.json").is_ok());
     }
 
     #[test]
