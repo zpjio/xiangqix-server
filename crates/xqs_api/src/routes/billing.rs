@@ -1,10 +1,11 @@
 //! Self-service QR billing routes (`/v1/billing/*`) and DoloPay webhook (`/v1/webhooks/dolopay`).
 
+use std::net::SocketAddr;
 use std::str::FromStr;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use serde_json::json;
@@ -140,9 +141,28 @@ pub async fn proxy_qrcode(
 /// DoloPay `DOLOPAY_REST_V1` settlement webhook (`POST /v1/webhooks/dolopay`).
 pub async fn dolopay_webhook(
     State(state): State<AppState>,
+    extensions: Extensions,
     headers: HeaderMap,
     Json(raw_json): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    let effective_trust_proxy = state.config.trust_proxy || peer.is_none();
+    let client_ip = crate::routes::auth::extract_client_ip(&headers, effective_trust_proxy, peer);
+    let wh_rate_key = format!("billing:webhook:{client_ip}");
+    let wh_count = state
+        .ephemeral
+        .incr_with_ttl(&wh_rate_key, 60)
+        .await
+        .map_err(|e| ApiError::internal(format!("webhook rate limit error: {e}")))?;
+    if wh_count > 120 {
+        return Err(ApiError::too_many_requests(
+            "webhook_rate_limited",
+            "回调请求过于频繁，请稍后重试",
+        ));
+    }
+
     let payload: DoloPayWebhookPayload = serde_json::from_value(raw_json.clone()).map_err(|e| {
         ApiError::bad_request("invalid_webhook_payload", format!("回调参数解析失败: {e}"))
     })?;
@@ -150,13 +170,16 @@ pub async fn dolopay_webhook(
     let header_app_id = headers
         .get("X-DoloPay-App-Id")
         .and_then(|v| v.to_str().ok());
+    let header_ts = headers
+        .get("X-DoloPay-Timestamp")
+        .and_then(|v| v.to_str().ok());
     let header_sig = headers
         .get("X-DoloPay-Signature")
         .and_then(|v| v.to_str().ok());
 
     state
         .dolopay
-        .verify_webhook(header_app_id, header_sig, &payload)?;
+        .verify_webhook(header_app_id, header_ts, header_sig, &payload)?;
 
     // 幂等键必须完全派生自签名覆盖的回调字段，避免未签名 HTTP Header 被伪造导致幂等表膨胀。
     let idempotency_key = format!(

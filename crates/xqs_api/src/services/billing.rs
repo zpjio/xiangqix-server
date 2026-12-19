@@ -25,6 +25,12 @@ pub fn cents_to_yuan(cents: i32) -> String {
 fn validate_return_url(raw: &str, allow_dev_auth: bool) -> Result<String, ApiError> {
     let parsed = url::Url::parse(raw)
         .map_err(|_| ApiError::bad_request("invalid_return_url", "returnUrl 格式无效"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_return_url",
+            "returnUrl 禁止包含内嵌认证凭据",
+        ));
+    }
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let allowed = match scheme {
@@ -149,6 +155,50 @@ pub async fn create_order(
     let plan_code: String = sku_row.get("plan_code");
     let duration_days: Option<i32> = sku_row.get("duration_days");
     let amount_cents: i32 = sku_row.get("price_cents");
+
+    // Reuse an existing unexpired pending order for the same SKU + channel to prevent flooding DoloPay.
+    let existing_same = sqlx::query(
+        r#"
+        SELECT id, out_trade_no, sku_code, sku_name, plan_code, duration_days,
+               amount_cents, channel, status, remark_code, cashier_url,
+               expires_at, paid_at, created_at
+        FROM billing_orders
+        WHERE user_id = $1
+          AND sku_code = $2
+          AND channel = $3
+          AND status = 'pending'
+          AND expires_at > now()
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(&sku_code)
+    .bind(req.channel.as_str())
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(row) = existing_same {
+        return Ok(row_to_order_dto(&row));
+    }
+
+    let active_pending_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM billing_orders
+        WHERE user_id = $1
+          AND status = 'pending'
+          AND expires_at > now()
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(&state.db)
+    .await?;
+    if active_pending_count >= 2 {
+        return Err(ApiError::too_many_requests(
+            "too_many_pending_orders",
+            "您有未支付的待处理订单，请先完成支付或等待原订单过期后再新建",
+        ));
+    }
 
     let nickname: String = sqlx::query_scalar("SELECT nickname FROM users WHERE id = $1")
         .bind(user_id)
@@ -425,7 +475,8 @@ pub async fn settle_dolopay_webhook(
     // 2. Lock matching order row.
     let order_row = sqlx::query(
         r#"
-        SELECT id, user_id, sku_code, plan_code, duration_days, amount_cents, status
+        SELECT id, user_id, sku_code, plan_code, duration_days, amount_cents,
+               channel, provider_order_id, entitlement_id, status
         FROM billing_orders
         WHERE out_trade_no = $1
         FOR UPDATE
@@ -442,9 +493,26 @@ pub async fn settle_dolopay_webhook(
     let plan_code: String = order_row.get("plan_code");
     let duration_days: Option<i32> = order_row.get("duration_days");
     let expected_amount_cents: i32 = order_row.get("amount_cents");
+    let stored_channel: String = order_row.get("channel");
+    let stored_provider_order_id: Option<String> = order_row.get("provider_order_id");
+    let existing_entitlement_id: Option<Uuid> = order_row.get("entitlement_id");
     let current_status: String = order_row.get("status");
 
-    // 3. Verify nominal amount matches order amount (guards against tampered orders).
+    // 3. Cross-check provider_order_id, channel, nominal & actual amount, and attach binding.
+    if let Some(expected_pid) = stored_provider_order_id.as_deref() {
+        if expected_pid != payload.order_id {
+            return Err(ApiError::bad_request(
+                "provider_order_id_mismatch",
+                "回调网关订单号与本地记录不一致",
+            ));
+        }
+    }
+    if !payload.channel.eq_ignore_ascii_case(&stored_channel) {
+        return Err(ApiError::bad_request(
+            "channel_mismatch",
+            "回调支付渠道与订单记录不一致",
+        ));
+    }
     if payload.nominal_amount_cents != i64::from(expected_amount_cents) {
         return Err(ApiError::bad_request(
             "amount_mismatch",
@@ -454,12 +522,41 @@ pub async fn settle_dolopay_webhook(
             ),
         ));
     }
+    if payload.actual_amount_cents <= 0
+        || (payload.actual_amount_cents - i64::from(expected_amount_cents)).abs() > 100
+    {
+        return Err(ApiError::bad_request(
+            "actual_amount_out_of_range",
+            format!(
+                "实付金额异常: expected ~{} cents, got {}",
+                expected_amount_cents, payload.actual_amount_cents
+            ),
+        ));
+    }
+    if let Some(attach) = payload
+        .attach
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expected_attach = format!("uid={user_id}&sku={sku_code}");
+        if attach != expected_attach {
+            return Err(ApiError::bad_request(
+                "attach_mismatch",
+                "回调业务绑定参数 attach 与订单不一致",
+            ));
+        }
+    }
 
     let now = Utc::now();
     let mut granted_entitlement = false;
 
-    // 4. Only grant entitlement on PAID status when order is not already paid and user is active.
-    if payload.status.eq_ignore_ascii_case("PAID") && current_status != "paid" {
+    // 4. Only grant entitlement on PAID status when order is neither paid nor refunded and has no prior grant.
+    if payload.status.eq_ignore_ascii_case("PAID")
+        && current_status != "paid"
+        && current_status != "refunded"
+        && existing_entitlement_id.is_none()
+    {
         let user_status: Option<String> =
             sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
                 .bind(user_id)
@@ -1158,5 +1255,16 @@ mod tests {
         assert!(validate_sku_pricing(5000, Some(4000), Some(31)).is_err());
         // Rejects out-of-range duration.
         assert!(validate_sku_pricing(1000, None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn validate_return_url_blocks_credentials_and_external_hosts() {
+        assert!(validate_return_url("https://xiangqix.com/billing/done", false).is_ok());
+        assert!(validate_return_url("https://app.xiangqix.com/billing", false).is_ok());
+        assert!(validate_return_url("https://user:pass@xiangqix.com/billing", false).is_err());
+        assert!(validate_return_url("https://evil.example.com/phish", false).is_err());
+        assert!(validate_return_url("javascript:alert(1)", false).is_err());
+        assert!(validate_return_url("http://localhost:5173/billing", false).is_err());
+        assert!(validate_return_url("http://localhost:5173/billing", true).is_ok());
     }
 }
