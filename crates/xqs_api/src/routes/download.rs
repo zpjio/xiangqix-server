@@ -13,6 +13,8 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::StreamExt;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use xq_sync_proto::ProblemDetails;
 
 use crate::ephemeral::EphemeralStore;
@@ -23,10 +25,19 @@ use crate::state::AppState;
 
 /// 同 IP+文件去重窗口（秒），与旧 Python 计数器口径一致。
 const DOWNLOAD_DEDUPE_TTL_SEC: u64 = 3;
+/// 单 IP 每分钟最大下载请求数（防止恶意刷统计与带宽滥用）。
+const DOWNLOAD_RATE_LIMIT_PER_MIN: i64 = 120;
+const DOWNLOAD_RATE_LIMIT_WINDOW_SEC: u64 = 60;
+/// CDN 跳转前对象存在性校验结果缓存（秒），防止伪造不存在的 key 污染下载统计。
+const CDN_EXISTS_CACHE_TTL_SEC: u64 = 300;
 
 /// 路由到独立分发桶（`XQS_OSS_DIST_BUCKET`，默认 `xiangqix-dist`）的 object 前缀。
 /// 未配置分发桶时回落到主桶（`XQS_OSS_BUCKET`）。
 const DIST_BUCKET_PREFIXES: &[&str] = &["xqnn/"];
+
+/// 允许通过 `/v1/download/{*key}` 访问的公开对象前缀白名单（防止读取桶内其他对象）。
+const ALLOWED_KEY_PREFIXES: &[&str] = &["dl/", "xqnn/", "models/"];
+const ALLOWED_EXACT_KEYS: &[&str] = &["version.json"];
 
 /// 下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。
 ///
@@ -58,16 +69,42 @@ pub async fn download_file(
     ClientPeer(peer): ClientPeer,
     AxumPath(key): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    // 1. 路径安全校验
+    // 1. 路径安全校验（含前缀白名单）
     validate_key(&key)?;
+
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let ip_hash = compute_ip_hash(&client_ip, state.config.jwt_private_key_hex.as_deref());
+
+    // 1.2 单 IP 限流（每分钟上限，防止刷榜与带宽滥用）
+    let rl_key = format!("dl:rl:{ip_hash}");
+    if let Ok(cnt) = state
+        .ephemeral
+        .incr_with_ttl(&rl_key, DOWNLOAD_RATE_LIMIT_WINDOW_SEC)
+        .await
+    {
+        if cnt > DOWNLOAD_RATE_LIMIT_PER_MIN {
+            return Err(ApiError::too_many_requests(
+                "download_rate_limited",
+                "下载请求过于频繁，请稍后再试",
+            ));
+        }
+    }
 
     // 1.5 下载通道切换：cdn 模式命中白名单则 302 跳 CDN（HEAD 同样跳，让预检也落到 CDN）。
     let channel = DownloadChannel::load(&state).await;
     if channel.cdn_enabled() && channel.validate_redirect_target(&key).is_some() {
+        // 若配置了 OSS 内网客户端，先走缓存/HEAD 确认对象存在，防止伪造路径污染统计
+        if let Some(oss) = state.oss.as_ref() {
+            if !verify_cdn_object_exists(&state, oss, &key).await? {
+                return Err(ApiError::not_found(
+                    "oss_object_not_found",
+                    "文件不存在或已下线",
+                ));
+            }
+        }
         if method == Method::GET {
-            let ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
             // cdn 跳转也记一次（source=cdn），通道用量可与 ecs 比对
-            record_download_event_cdn(state.clone(), key.clone(), &headers, ip);
+            record_download_event_cdn(state.clone(), key.clone(), &headers, ip_hash);
         }
         return build_cdn_redirect(&channel, &key);
         // 白名单未命中：不跳转，回落到 ecs 流式（若 OSS 已配置），保持老对象可下载
@@ -144,8 +181,7 @@ pub async fn download_file(
     // 4.5 下载统计：仅 GET 且回源 200 记一次（HEAD 预检与 206 断点续传不重复计数），
     //     异步落库，不阻塞流式转发。
     if method == Method::GET && oss_status == StatusCode::OK {
-        let ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
-        record_download_event(state.clone(), key.clone(), &headers, ip);
+        record_download_event(state.clone(), key.clone(), &headers, ip_hash);
     }
 
     // 5. 构造客户端响应头（透传 OSS 元信息）
@@ -160,11 +196,12 @@ pub async fn download_file(
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static(infer_mime(&key)));
 
-    let filename = key.rsplit('/').next().unwrap_or("download");
+    let raw_filename = key.rsplit('/').next().unwrap_or("download");
+    let safe_filename = sanitize_disposition_filename(raw_filename);
     let disposition_value = format!(
         "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-        filename,
-        urlencode(filename),
+        safe_filename,
+        urlencode(&safe_filename),
     );
     let disposition = HeaderValue::from_str(&disposition_value)
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
@@ -233,28 +270,96 @@ fn is_website_html_fallback(key: &str, content_type: Option<&str>) -> bool {
     normalized == "text/html" || normalized == "application/xhtml+xml"
 }
 
-/// 校验 OSS object key 安全性：拒绝 `..`、空字节、空路径。
+/// 校验 OSS object key 安全性：拒绝 `..`、控制字符、反斜杠，并强制命中公开前缀白名单。
 fn validate_key(key: &str) -> Result<(), ApiError> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return Err(ApiError::bad_request("empty_key", "object key 不能为空"));
     }
-    if trimmed.contains('\0') {
+    if trimmed.starts_with('/')
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return Err(ApiError::bad_request(
             "invalid_key",
             "object key 含非法字符",
         ));
     }
-    // 拒绝任何 `..` 目录穿越片段
+    // 拒绝任何 `..` 或 `.` 目录穿越片段
     for segment in trimmed.split('/') {
-        if segment == ".." {
+        if segment == ".." || segment == "." {
             return Err(ApiError::bad_request(
                 "invalid_key",
                 "object key 含非法路径片段",
             ));
         }
     }
+    let allowed = ALLOWED_EXACT_KEYS.contains(&trimmed)
+        || ALLOWED_KEY_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix));
+    if !allowed {
+        return Err(ApiError::bad_request(
+            "invalid_key_prefix",
+            "仅允许下载公开分发目录中的对象",
+        ));
+    }
     Ok(())
+}
+
+fn sanitize_disposition_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | ';' | '\r' | '\n') && !c.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn compute_ip_hash(ip: &str, secret_opt: Option<&str>) -> String {
+    let salt = secret_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("xiangqix-download-ip-salt-v1");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(salt.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(b"dl-ip:");
+    mac.update(ip.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+async fn verify_cdn_object_exists(
+    state: &AppState,
+    oss: &crate::providers::oss::OssClient,
+    key: &str,
+) -> Result<bool, ApiError> {
+    let cache_key = format!("dl:exists:{key}");
+    if let Ok(Some(val)) = state.ephemeral.get(&cache_key).await {
+        return Ok(val == "1");
+    }
+    let resp = oss
+        .head_object(key, None)
+        .await
+        .map_err(|e| ApiError::internal(format!("oss head check network: {e}")))?;
+    let status = resp.status().as_u16();
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let exists = (status == 200 || status == 206) && !is_website_html_fallback(key, ct);
+    let _ = state
+        .ephemeral
+        .set_ex(
+            &cache_key,
+            if exists { "1" } else { "0" },
+            CDN_EXISTS_CACHE_TTL_SEC,
+        )
+        .await;
+    Ok(exists)
 }
 
 /// 根据文件扩展名推断 MIME type。
@@ -290,7 +395,7 @@ fn urlencode(s: &str) -> String {
 
 /// 异步记录一次下载事件：3 秒同 IP+文件去重（EphemeralStore SETNX EX），
 /// 写入失败仅 warn，不影响下载。隐私：IP 只存 sha256 哈希，不落明文。
-fn record_download_event(state: AppState, key: String, headers: &HeaderMap, ip: String) {
+fn record_download_event(state: AppState, key: String, headers: &HeaderMap, ip_hash: String) {
     let ua = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -303,24 +408,24 @@ fn record_download_event(state: AppState, key: String, headers: &HeaderMap, ip: 
     let platform = infer_platform(ua.as_deref(), &key);
     let source = infer_source(ua.as_deref(), referer.as_deref());
 
-    record_download_event_with_source(state, key, headers, ip, platform, source);
+    record_download_event_with_source(state, key, headers, ip_hash, platform, source);
 }
 
 /// cdn 302 跳转时也记一次事件，source 固定为 `cdn`，便于比对两通道实际用量。
-fn record_download_event_cdn(state: AppState, key: String, headers: &HeaderMap, ip: String) {
+fn record_download_event_cdn(state: AppState, key: String, headers: &HeaderMap, ip_hash: String) {
     let ua = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(256).collect::<String>());
     let platform = infer_platform(ua.as_deref(), &key);
-    record_download_event_with_source(state, key, headers, ip, platform, "cdn");
+    record_download_event_with_source(state, key, headers, ip_hash, platform, "cdn");
 }
 
 fn record_download_event_with_source(
     state: AppState,
     key: String,
     headers: &HeaderMap,
-    ip: String,
+    ip_hash: String,
     platform: &'static str,
     source: &'static str,
 ) {
@@ -330,8 +435,6 @@ fn record_download_event_with_source(
         .map(|s| s.chars().take(256).collect::<String>());
 
     tokio::spawn(async move {
-        let ip_hash = crate::jwt::sha256_hex(&ip);
-
         // 同 IP+文件 3 秒窗口去重；存储故障时放行记录（统计可用性优先于严格去重）
         let dedupe_key = download_dedupe_key(&ip_hash, &key);
         if !acquire_download_slot(state.ephemeral.as_ref(), &dedupe_key).await {
@@ -414,8 +517,13 @@ fn infer_source(ua: Option<&str>, referer: Option<&str>) -> &'static str {
     {
         return "desktop";
     }
-    if referer.map(|r| r.contains("xiangqix.com")).unwrap_or(false) {
-        return "website";
+    if let Some(ref_url) = referer.and_then(|r| url::Url::parse(r).ok()) {
+        if let Some(host) = ref_url.host_str() {
+            let host_lc = host.to_ascii_lowercase();
+            if host_lc == "xiangqix.com" || host_lc.ends_with(".xiangqix.com") {
+                return "website";
+            }
+        }
     }
     "other"
 }
@@ -503,8 +611,16 @@ mod tests {
     #[test]
     fn validate_key_accepts_normal() {
         assert!(validate_key("dl/1.2.3/XiangqiX-1.2.3-universal.dmg").is_ok());
-        assert!(validate_key("releases/mac/arm64/build.zip").is_ok());
-        assert!(validate_key("xiangqix-app.tar.gz").is_ok());
+        assert!(validate_key("xqnn/v6_0/model.xqnn").is_ok());
+        assert!(validate_key("models/manifest.json").is_ok());
+        assert!(validate_key("version.json").is_ok());
+    }
+
+    #[test]
+    fn validate_key_rejects_disallowed_prefix() {
+        assert!(validate_key("secrets/private.key").is_err());
+        assert!(validate_key("releases/mac/arm64/build.zip").is_err());
+        assert!(validate_key("xiangqix-app.tar.gz").is_err());
     }
 
     #[test]
