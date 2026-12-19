@@ -22,6 +22,26 @@ pub fn cents_to_yuan(cents: i32) -> String {
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
 }
 
+fn validate_return_url(raw: &str, allow_dev_auth: bool) -> Result<String, ApiError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| ApiError::bad_request("invalid_return_url", "returnUrl 格式无效"))?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let allowed = match scheme {
+        "https" => host == "xiangqix.com" || host.ends_with(".xiangqix.com"),
+        "http" if allow_dev_auth => host == "localhost" || host == "127.0.0.1",
+        "capacitor" if allow_dev_auth => host == "localhost",
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError::bad_request(
+            "invalid_return_url",
+            "returnUrl 仅允许跳转至 xiangqix.com 域名",
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 fn qr_proxy_url(channel: BillingChannel) -> String {
     format!("/v1/billing/qrcode/{}", channel.as_str())
 }
@@ -144,6 +164,16 @@ pub async fn create_order(
     let attach = format!("uid={user_id}&sku={sku_code}");
     let product_title = format!("象棋X · {sku_name}");
 
+    let validated_return_url = match req
+        .return_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_return_url(raw, state.config.allow_dev_auth)?),
+        None => None,
+    };
+
     let created = state
         .dolopay
         .create_order(DoloPayCreateOrderParams {
@@ -152,7 +182,7 @@ pub async fn create_order(
             amount_yuan: &amount_yuan,
             product_title: &product_title,
             attach: Some(&attach),
-            return_url_override: req.return_url.as_deref(),
+            return_url_override: validated_return_url.as_deref(),
             payer_nick_name: Some(&nickname),
         })
         .await?;
@@ -270,11 +300,9 @@ pub async fn mark_order_paid(
         provider_order_id.ok_or_else(|| ApiError::internal("order missing provider_order_id"))?;
     let res = state.dolopay.mark_paid(&provider_id).await?;
 
-    let next_status = if res.status.eq_ignore_ascii_case("PAID") {
-        BillingOrderStatus::Paid
-    } else {
-        BillingOrderStatus::AwaitingApproval
-    };
+    // 注意：此处不直接将本地订单置为 `paid`（否则后续支付回调看到 status='paid' 会跳过权益发放），
+    // 统一推进到 `awaiting_approval`（已 paid 的保持不变），由权威回调统一入账发权益。
+    let next_status = BillingOrderStatus::AwaitingApproval;
 
     sqlx::query(
         r#"
