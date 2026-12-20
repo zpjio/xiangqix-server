@@ -3579,3 +3579,24 @@ pub async fn admin_adjust_user_credits(
     .await;
     Ok(Json(res))
 }
+
+pub async fn admin_run_expiry_reminders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::services::messages::ExpiryReminderRunStats>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let stats = crate::services::messages::run_gentle_expiry_reminders(&state.db).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "messages.expiry_reminders_run",
+        &ip,
+        json!({
+            "scannedUsers": stats.scanned_users,
+            "sentMessages": stats.sent_messages,
+        }),
+    )
+    .await;
+    Ok(Json(stats))
+}
