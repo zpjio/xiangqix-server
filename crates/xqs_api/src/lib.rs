@@ -195,6 +195,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/redeem", post(routes::account::redeem_code))
         .route("/v1/billing/skus", get(routes::billing::list_skus))
+        .route("/v1/billing/catalog", get(routes::billing::list_skus))
+        .route(
+            "/v1/billing/coupons/preview",
+            post(routes::billing::preview_coupon),
+        )
         .route(
             "/v1/billing/qrcode/{channel}",
             get(routes::billing::proxy_qrcode),
@@ -308,6 +313,16 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/admin/billing/skus/{code}",
             axum::routing::patch(routes::admin::admin_patch_billing_sku),
+        )
+        .route("/v1/admin/plans", get(routes::admin::admin_list_plans))
+        .route(
+            "/v1/admin/plans/{code}",
+            axum::routing::put(routes::admin::admin_update_plan),
+        )
+        .route(
+            "/v1/admin/billing/coupons",
+            get(routes::admin::admin_list_billing_coupons)
+                .post(routes::admin::admin_create_billing_coupon),
         )
         .route(
             "/v1/admin/messages",

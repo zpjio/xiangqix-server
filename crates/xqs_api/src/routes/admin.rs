@@ -3353,6 +3353,72 @@ pub async fn admin_patch_billing_sku(
     Ok(Json(json!({ "sku": after })))
 }
 
+pub async fn admin_list_plans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let plans = crate::services::billing::admin_list_plans(&state.db).await?;
+    Ok(Json(json!({ "plans": plans })))
+}
+
+pub async fn admin_update_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+    Json(req): Json<crate::services::billing::UpdatePlanInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let (before, after) = crate::services::billing::admin_update_plan(&state.db, &code, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "plans.updated",
+        &ip,
+        json!({
+            "code": after.code,
+            "before": before,
+            "after": after,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "plan": after })))
+}
+
+pub async fn admin_list_billing_coupons(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let coupons = crate::services::billing::admin_list_coupons(&state.db).await?;
+    Ok(Json(json!({ "coupons": coupons })))
+}
+
+pub async fn admin_create_billing_coupon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::services::billing::CreateCouponInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let coupon = crate::services::billing::admin_create_coupon(&state.db, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "billing.coupon_created",
+        &ip,
+        json!({
+            "code": coupon.code,
+            "discountType": coupon.discount_type,
+            "discountValue": coupon.discount_value,
+            "campaignTag": coupon.campaign_tag,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "coupon": coupon })))
+}
+
 pub async fn admin_list_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
