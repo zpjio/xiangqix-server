@@ -32,7 +32,13 @@ const REDEEM_RL_PER_USER: i64 = 10;
 const REDEEM_RL_PER_IP: i64 = 30;
 const REFERRAL_REWARD_DAYS: i32 = 7;
 const REFERRAL_BONUS_CREDITS: i64 = 20;
-const REFERRAL_MAX_ANNUAL_REWARDS: i64 = 12;
+const REFERRAL_MAX_WEEKLY_REWARDS: i64 = 2;
+const REFERRAL_MAX_ANNUAL_REWARDS: i64 = 6;
+const REFERRAL_NEW_ACCOUNT_WINDOW_DAYS: i64 = 7;
+const REFERRAL_TRY_RL_WINDOW_SEC: u64 = 600;
+const REFERRAL_TRY_RL_PER_IP: i64 = 15;
+const REFERRAL_IP_DAILY_CAP: i64 = 2;
+const REFERRAL_IP_DAILY_TTL_SEC: u64 = 86_400;
 
 pub const ENTITLEMENT_TOKEN_HEADER: HeaderName =
     HeaderName::from_static("x-xiangqix-entitlement-token");
@@ -313,7 +319,7 @@ pub async fn redeem_code(
     }
     // Seamlessly route `REF-...` friend referral codes through the bilateral referral engine.
     if normalized.starts_with("REF") && normalized.len() >= 11 {
-        let bound = bind_referral_internal(&state, auth.user_id, &req.code).await?;
+        let bound = bind_referral_internal(&state, auth.user_id, &req.code, &client_ip).await?;
         return Ok(Json(RedeemResponse {
             redeemed: bound.bound,
             plan_code: "member".to_string(),
@@ -602,7 +608,33 @@ async fn bind_referral_internal(
     state: &AppState,
     invitee_user_id: Uuid,
     raw_code: &str,
+    client_ip: &str,
 ) -> Result<BindReferralResponse, ApiError> {
+    let ip_hash = crate::jwt::sha256_hex(client_ip);
+    let try_rl_key = format!("rl:ref:try:ip:{ip_hash}");
+    if let Ok(cnt) = state
+        .ephemeral
+        .incr_with_ttl(&try_rl_key, REFERRAL_TRY_RL_WINDOW_SEC)
+        .await
+    {
+        if cnt > REFERRAL_TRY_RL_PER_IP {
+            return Err(ApiError::too_many_requests(
+                "referral_rate_limited",
+                "邀请码验证过于频繁，请 10 分钟后再试",
+            ));
+        }
+    }
+
+    let ip_day_key = format!("rl:ref:ip:{ip_hash}");
+    if let Ok(Some(raw_cnt)) = state.ephemeral.get(&ip_day_key).await {
+        if raw_cnt.parse::<i64>().unwrap_or(0) >= REFERRAL_IP_DAILY_CAP {
+            return Err(ApiError::too_many_requests(
+                "referral_ip_rate_limited",
+                "当前网络今日邀请奖励领取次数已达上限，请明天再试",
+            ));
+        }
+    }
+
     let formatted = format_referral_code(raw_code);
     if formatted.len() < 10 || formatted.len() > 32 {
         return Err(ApiError::bad_request("invalid_referral_code", "邀请码格式无效"));
@@ -625,15 +657,47 @@ async fn bind_referral_internal(
         return Err(ApiError::bad_request("self_referral_not_allowed", "不能绑定自己的邀请码"));
     }
 
-    let already_bound: Option<Uuid> = sqlx::query_scalar(
-        "SELECT referred_by_user_id FROM users WHERE id = $1 FOR UPDATE",
+    let invitee_row = sqlx::query(
+        "SELECT referred_by_user_id, created_at FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(invitee_user_id)
     .fetch_optional(&mut *tx)
-    .await?
-    .flatten();
+    .await?;
+    let Some(invitee_row) = invitee_row else {
+        return Err(ApiError::not_found("user_not_found", "账号不存在"));
+    };
+    let already_bound: Option<Uuid> = invitee_row.get("referred_by_user_id");
     if already_bound.is_some() {
         return Err(ApiError::conflict("referral_already_bound", "该账号已绑定过棋友邀请码"));
+    }
+    let invitee_created_at: DateTime<Utc> = invitee_row.get("created_at");
+    if now - invitee_created_at > Duration::days(REFERRAL_NEW_ACCOUNT_WINDOW_DAYS) {
+        return Err(ApiError::bad_request(
+            "referral_window_expired",
+            "仅支持注册 7 天内的新账号绑定邀请码",
+        ));
+    }
+
+    // Prevent same-device alt-account farming across historical sessions.
+    let shared_device: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+            FROM sessions s1
+            JOIN sessions s2 ON s1.device_id = s2.device_id
+            WHERE s1.user_id = $1 AND s2.user_id = $2
+        )
+        "#,
+    )
+    .bind(inviter_user_id)
+    .bind(invitee_user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if shared_device {
+        return Err(ApiError::bad_request(
+            "same_device_referral_not_allowed",
+            "检测到同一设备切换账号，无法领取邀请奖励",
+        ));
     }
 
     // Prevent mutual referral loops (A invites B while B already invited A).
@@ -648,7 +712,18 @@ async fn bind_referral_internal(
         return Err(ApiError::bad_request("mutual_referral_not_allowed", "不能互相绑定邀请码"));
     }
 
-    // Annual cap per inviter to prevent farming while keeping rewards generous for real players.
+    // Weekly and annual caps per inviter to prevent farming while keeping rewards generous for real players.
+    let weekly_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::BIGINT
+        FROM referral_rewards
+        WHERE inviter_user_id = $1 AND created_at > $2
+        "#,
+    )
+    .bind(inviter_user_id)
+    .bind(now - Duration::days(7))
+    .fetch_one(&mut *tx)
+    .await?;
     let annual_count: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*)::BIGINT
@@ -661,11 +736,12 @@ async fn bind_referral_internal(
     .fetch_one(&mut *tx)
     .await?;
 
-    let inviter_days = if annual_count < REFERRAL_MAX_ANNUAL_REWARDS {
-        REFERRAL_REWARD_DAYS
-    } else {
-        0
-    };
+    let inviter_days =
+        if weekly_count < REFERRAL_MAX_WEEKLY_REWARDS && annual_count < REFERRAL_MAX_ANNUAL_REWARDS {
+            REFERRAL_REWARD_DAYS
+        } else {
+            0
+        };
     let invitee_days = REFERRAL_REWARD_DAYS;
 
     sqlx::query(
@@ -726,11 +802,16 @@ async fn bind_referral_internal(
         "referralCode": formatted,
         "inviterDays": inviter_days,
         "inviteeDays": invitee_days,
+        "clientIp": client_ip,
     }))
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
+    let _ = state
+        .ephemeral
+        .incr_with_ttl(&ip_day_key, REFERRAL_IP_DAILY_TTL_SEC)
+        .await;
 
     Ok(BindReferralResponse {
         bound: true,
@@ -815,9 +896,12 @@ pub async fn get_referral(
 pub async fn bind_referral(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
     Json(req): Json<BindReferralRequest>,
 ) -> Result<Json<BindReferralResponse>, ApiError> {
-    let res = bind_referral_internal(&state, auth.user_id, &req.code).await?;
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let res = bind_referral_internal(&state, auth.user_id, &req.code, &client_ip).await?;
     Ok(Json(res))
 }
 

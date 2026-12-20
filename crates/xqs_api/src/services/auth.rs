@@ -31,6 +31,55 @@ const EMAIL_COOLDOWN_SEC: u64 = 60;
 const EMAIL_MAX_ATTEMPTS: u32 = 5;
 const EMAIL_VERIFY_FAIL_LIMIT: i64 = 30;
 const EMAIL_VERIFY_FAIL_TTL_SEC: u64 = 3600;
+const REG_IP_DAILY_CAP: i64 = 5;
+const REG_DEVICE_DAILY_CAP: i64 = 3;
+const REG_RL_TTL_SEC: u64 = 86_400;
+
+const DISPOSABLE_EMAIL_DOMAINS: &[&str] = &[
+    "10minutemail.com",
+    "10minutemail.net",
+    "guerrillamail.com",
+    "guerrillamail.org",
+    "guerrillamailblock.com",
+    "sharklasers.com",
+    "mailinator.com",
+    "yopmail.com",
+    "yopmail.fr",
+    "tempmail.com",
+    "temp-mail.org",
+    "temp-mail.io",
+    "tempmail.plus",
+    "trashmail.com",
+    "trashmail.net",
+    "dispostable.com",
+    "maildrop.cc",
+    "getnada.com",
+    "nada.email",
+    "mohmal.com",
+    "throwawaymail.com",
+    "fakeinbox.com",
+    "mailnesia.com",
+    "mintemail.com",
+    "mytemp.email",
+    "emailondeck.com",
+    "linshi-email.com",
+    "linshiyouxiang.net",
+    "bccto.me",
+    "chacuo.net",
+    "24mail.chacuo.net",
+    "027168.com",
+    "snapmail.cc",
+    "moakt.com",
+    "dropmail.me",
+    "mail.tm",
+    "mail.gw",
+];
+
+fn is_disposable_email_domain(domain: &str) -> bool {
+    DISPOSABLE_EMAIL_DOMAINS
+        .iter()
+        .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct QrTicketRecord {
@@ -158,6 +207,26 @@ async fn record_verify_failure(state: &AppState, client_ip: &str) -> Result<(), 
 fn default_nickname_for_seed(seed: &str) -> String {
     let tag = &sha256_hex(seed)[..4].to_ascii_uppercase();
     format!("棋友{tag}")
+}
+
+async fn device_already_claimed_trial_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    device_id: &str,
+) -> Result<bool, ApiError> {
+    let claimed: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+            FROM sessions s
+            JOIN entitlements e ON e.user_id = s.user_id
+            WHERE s.device_id = $1 AND e.source = 'trial'
+        )
+        "#,
+    )
+    .bind(device_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(claimed)
 }
 
 async fn grant_welcome_trial_tx(
@@ -314,6 +383,21 @@ async fn find_or_create_email_user(
         .execute(&mut **tx)
         .await?;
         return Ok((user_id, false));
+    }
+
+    if let Some((local, domain)) = email.split_once('@') {
+        if local.contains('+') {
+            return Err(ApiError::bad_request(
+                "email_alias_not_allowed",
+                "新注册账号不支持包含 + 号的邮箱别名",
+            ));
+        }
+        if is_disposable_email_domain(domain) {
+            return Err(ApiError::bad_request(
+                "disposable_email_not_allowed",
+                "暂不支持临时/一次性邮箱注册，请使用常用邮箱",
+            ));
+        }
     }
 
     let domain_mask = mask_email(email);
@@ -636,7 +720,7 @@ pub async fn weapp_login(
         req.nickname.as_deref(),
     )
     .await?;
-    let trial_ends_at = if is_new_user {
+    let trial_ends_at = if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
         grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
     } else {
         None
@@ -1149,6 +1233,14 @@ pub async fn email_send(
     }
 
     let email = normalize_email(raw_email)?;
+    if let Some((_, domain)) = email.split_once('@') {
+        if is_disposable_email_domain(domain) {
+            return Err(ApiError::bad_request(
+                "disposable_email_not_allowed",
+                "暂不支持临时/一次性邮箱，请使用常用邮箱",
+            ));
+        }
+    }
     // Stored OTP and account identity stay on the full address, not the alias bucket.
     let email_hash = sha256_hex(&email);
     let rate_bucket = email_rate_bucket(&email);
@@ -1350,7 +1442,33 @@ pub async fn email_verify(
 
     let mut tx = state.db.begin().await?;
     let (user_id, is_new_user) = find_or_create_email_user(&mut tx, &email).await?;
-    let trial_ends_at = if is_new_user {
+    if is_new_user {
+        let reg_ip_key = format!("rl:reg:ip:{}", sha256_hex(client_ip));
+        let reg_ip_cnt = state
+            .ephemeral
+            .incr_with_ttl(&reg_ip_key, REG_RL_TTL_SEC)
+            .await
+            .map_err(ApiError::internal)?;
+        if reg_ip_cnt > REG_IP_DAILY_CAP {
+            return Err(ApiError::too_many_requests(
+                "reg_ip_rate_limited",
+                "当前网络今日注册账号过多，请 24 小时后再试",
+            ));
+        }
+        let reg_dev_key = format!("rl:reg:dev:{}", sha256_hex(&device_id));
+        let reg_dev_cnt = state
+            .ephemeral
+            .incr_with_ttl(&reg_dev_key, REG_RL_TTL_SEC)
+            .await
+            .map_err(ApiError::internal)?;
+        if reg_dev_cnt > REG_DEVICE_DAILY_CAP {
+            return Err(ApiError::too_many_requests(
+                "reg_device_rate_limited",
+                "当前设备今日注册账号过多，请 24 小时后再试",
+            ));
+        }
+    }
+    let trial_ends_at = if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
         grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
     } else {
         None
