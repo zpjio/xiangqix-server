@@ -552,14 +552,14 @@ async fn grant_referral_bonus_tx(
 
     sqlx::query(
         r#"
-        INSERT INTO entitlements (user_id, plan_code, starts_at, ends_at, source, note)
-        VALUES ($1, 'member', $2, $3, 'referral', $4)
+        INSERT INTO entitlements (user_id, plan_code, source, source_ref, starts_at, ends_at)
+        VALUES ($1, 'member', 'referral', $4, $2, $3)
         "#,
     )
     .bind(user_id)
     .bind(now)
     .bind(ends_at)
-    .bind(format!("棋友邀请赠送 {days} 天 Pro 体验 ({ref_id})"))
+    .bind(ref_id)
     .execute(&mut **tx)
     .await?;
 
