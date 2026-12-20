@@ -172,7 +172,7 @@ pub async fn get_entitlements(
         auth.session_id,
         &eff.plan_code,
         expires_at_ms,
-        eff.features.link_auto_play,
+        &eff.features,
         now.timestamp(),
     ) {
         if let Ok(hv) = HeaderValue::from_str(&lease) {

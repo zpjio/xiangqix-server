@@ -8,6 +8,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use xqs_domain::PlanFeatures;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
@@ -18,8 +19,8 @@ pub struct Claims {
     pub exp: i64,
 }
 
-/// Default TTL for Ed25519-signed desktop entitlement leases (24 hours).
-pub const ENTITLEMENT_LEASE_TTL_SEC: i64 = 86_400;
+/// Default TTL for Ed25519-signed desktop entitlement leases (12 hours).
+pub const ENTITLEMENT_LEASE_TTL_SEC: i64 = 43_200;
 
 /// Signed entitlement lease payload verified offline/online by the desktop client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +33,8 @@ pub struct EntitlementLeaseClaims {
     pub expires_at: Option<i64>,
     pub link_auto_play: bool,
     pub ai_coach: bool,
+    #[serde(default)]
+    pub ai_coach_daily: u32,
     pub live_broadcast: bool,
     pub iat: i64,
     pub exp: i64,
@@ -175,7 +178,7 @@ impl JwtKeys {
         session_id: Uuid,
         plan_code: &str,
         plan_expires_at_ms: Option<i64>,
-        link_auto_play: bool,
+        features: &PlanFeatures,
         now_sec: i64,
     ) -> Result<String, String> {
         let header = JwtHeader {
@@ -183,16 +186,16 @@ impl JwtKeys {
             typ: "XQ-ENT".to_string(),
             kid: self.kid.clone(),
         };
-        let ai_coach = !plan_code.is_empty() && plan_code != "free";
         let claims = EntitlementLeaseClaims {
             iss: self.issuer.clone(),
             sub: user_id,
             sid: session_id,
             plan_code: plan_code.to_string(),
             expires_at: plan_expires_at_ms,
-            link_auto_play,
-            ai_coach,
-            live_broadcast: link_auto_play,
+            link_auto_play: features.link_auto_play,
+            ai_coach: features.ai_coach,
+            ai_coach_daily: features.ai_coach_daily,
+            live_broadcast: features.live_broadcast,
             iat: now_sec,
             exp: now_sec.saturating_add(ENTITLEMENT_LEASE_TTL_SEC),
         };
@@ -325,13 +328,20 @@ mod tests {
 
         let uid = Uuid::new_v4();
         let sid = Uuid::new_v4();
+        let features = PlanFeatures {
+            link_auto_play: true,
+            ai_coach: true,
+            ai_coach_daily: 150,
+            live_broadcast: true,
+            ..PlanFeatures::default()
+        };
         let lease = keys
             .sign_entitlement_lease(
                 uid,
                 sid,
                 "pro_yearly",
                 Some(1_800_000_000_000),
-                true,
+                &features,
                 1_700_000_000,
             )
             .unwrap();
@@ -342,6 +352,7 @@ mod tests {
         assert_eq!(claims.sid, sid);
         assert_eq!(claims.plan_code, "pro_yearly");
         assert!(claims.ai_coach);
+        assert_eq!(claims.ai_coach_daily, 150);
         assert!(claims.link_auto_play);
         assert!(claims.live_broadcast);
 

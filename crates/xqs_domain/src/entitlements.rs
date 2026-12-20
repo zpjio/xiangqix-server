@@ -36,6 +36,12 @@ pub struct PlanFeatures {
     pub snapshot_days: u32,
     #[serde(default)]
     pub link_auto_play: bool,
+    #[serde(default)]
+    pub ai_coach: bool,
+    #[serde(default)]
+    pub ai_coach_daily: u32,
+    #[serde(default)]
+    pub live_broadcast: bool,
 }
 
 impl Default for PlanFeatures {
@@ -48,6 +54,9 @@ impl Default for PlanFeatures {
             vision_daily: 5,
             snapshot_days: 0,
             link_auto_play: false,
+            ai_coach: true,
+            ai_coach_daily: 3,
+            live_broadcast: false,
         }
     }
 }
@@ -62,6 +71,9 @@ impl From<&PlanFeatures> for PlanFeaturesDto {
             vision_daily: value.vision_daily,
             snapshot_days: value.snapshot_days,
             link_auto_play: value.link_auto_play,
+            ai_coach: value.ai_coach,
+            ai_coach_daily: value.ai_coach_daily,
+            live_broadcast: value.live_broadcast,
         }
     }
 }
@@ -187,6 +199,9 @@ pub fn compute_effective_entitlement(
         features.vision_daily = features.vision_daily.max(plan.features.vision_daily);
         features.snapshot_days = features.snapshot_days.max(plan.features.snapshot_days);
         features.link_auto_play |= plan.features.link_auto_play;
+        features.ai_coach |= plan.features.ai_coach;
+        features.ai_coach_daily = features.ai_coach_daily.max(plan.features.ai_coach_daily);
+        features.live_broadcast |= plan.features.live_broadcast;
 
         if plan.code != "free" {
             has_paid_grant = true;
@@ -290,6 +305,9 @@ mod tests {
                     vision_daily: 100,
                     snapshot_days: 30,
                     link_auto_play: false,
+                    ai_coach: true,
+                    ai_coach_daily: 50,
+                    live_broadcast: false,
                 },
                 active: true,
             },
@@ -304,6 +322,9 @@ mod tests {
                     vision_daily: 100,
                     snapshot_days: 30,
                     link_auto_play: true,
+                    ai_coach: true,
+                    ai_coach_daily: 150,
+                    live_broadcast: true,
                 },
                 active: true,
             },

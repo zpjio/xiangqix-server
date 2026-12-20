@@ -550,6 +550,7 @@ pub async fn settle_dolopay_webhook(
 
     let now = Utc::now();
     let mut granted_entitlement = false;
+    let mut refunded_order = false;
 
     // 4. Only grant entitlement on PAID status when order is neither paid nor refunded and has no prior grant.
     if payload.status.eq_ignore_ascii_case("PAID")
@@ -580,8 +581,43 @@ pub async fn settle_dolopay_webhook(
                     .bind(now)
                     .fetch_one(&mut *tx)
                     .await?;
+                    // Cross-tier upgrade carryover: when upgrading from `member` to `member_yearly`,
+                    // convert remaining active paid `member` days (50% fair upgrade ratio, min 1 day)
+                    // onto the new `member_yearly` period and cap superseded `member` grants.
+                    let mut upgrade_bonus_days: i64 = 0;
+                    if plan_code == "member_yearly" {
+                        let prev_member_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+                            r#"
+                            SELECT MAX(ends_at)
+                            FROM entitlements
+                            WHERE user_id = $1 AND plan_code = 'member' AND source != 'trial' AND ends_at > $2
+                            "#,
+                        )
+                        .bind(user_id)
+                        .bind(now)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if let Some(prev_end) = prev_member_max_end {
+                            let rem_hours = (prev_end - now).num_hours();
+                            if rem_hours > 0 {
+                                let rem_days = (rem_hours + 23) / 24;
+                                upgrade_bonus_days = ((rem_days + 1) / 2).max(1);
+                                sqlx::query(
+                                    r#"
+                                    UPDATE entitlements
+                                    SET ends_at = $2
+                                    WHERE user_id = $1 AND plan_code = 'member' AND ends_at > $2
+                                    "#,
+                                )
+                                .bind(user_id)
+                                .bind(now)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                    }
                     let base_start = current_max_end.unwrap_or(now);
-                    Some(base_start + Duration::days(i64::from(days.max(1))))
+                    Some(base_start + Duration::days(i64::from(days.max(1)) + upgrade_bonus_days))
                 }
             };
 
@@ -675,6 +711,46 @@ pub async fn settle_dolopay_webhook(
             .execute(&mut *tx)
             .await?;
         }
+    } else if payload.status.eq_ignore_ascii_case("REFUNDED") && current_status != "refunded" {
+        sqlx::query(
+            "UPDATE billing_orders SET status = 'refunded', updated_at = $2 WHERE id = $1",
+        )
+        .bind(order_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(ent_id) = existing_entitlement_id {
+            sqlx::query(
+                r#"
+                UPDATE entitlements
+                SET ends_at = LEAST(COALESCE(ends_at, $2), $2)
+                WHERE id = $1
+                "#,
+            )
+            .bind(ent_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO audit_log (user_id, actor, action, detail)
+            VALUES ($1, 'dolopay_webhook', 'billing_order_refunded', $2)
+            "#,
+        )
+        .bind(user_id)
+        .bind(json!({
+            "orderId": order_id,
+            "outTradeNo": payload.out_trade_no,
+            "providerOrderId": payload.order_id,
+            "entitlementId": existing_entitlement_id,
+        }))
+        .execute(&mut *tx)
+        .await?;
+
+        refunded_order = true;
     } else if payload.status.eq_ignore_ascii_case("REJECTED") && current_status != "paid" {
         sqlx::query(
             "UPDATE billing_orders SET status = 'rejected', updated_at = now() WHERE id = $1",
@@ -698,6 +774,17 @@ pub async fn settle_dolopay_webhook(
     .await?;
 
     tx.commit().await?;
+
+    if refunded_order {
+        let dedupe = format!("refunded:dolopay:{}", payload.order_id);
+        crate::services::messages::notify_membership_refunded(
+            &state.db,
+            user_id,
+            &payload.out_trade_no,
+            Some(&dedupe),
+        )
+        .await;
+    }
 
     if granted_entitlement {
         let end_ms_opt = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(

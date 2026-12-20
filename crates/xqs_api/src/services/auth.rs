@@ -160,13 +160,39 @@ fn default_nickname_for_seed(seed: &str) -> String {
     format!("棋友{tag}")
 }
 
+async fn grant_welcome_trial_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    trial_days: u32,
+) -> Result<Option<DateTime<Utc>>, ApiError> {
+    if trial_days == 0 {
+        return Ok(None);
+    }
+    let now = Utc::now();
+    let ends_at = now + ChronoDuration::days(i64::from(trial_days));
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        INSERT INTO entitlements (user_id, plan_code, source, source_ref, starts_at, ends_at)
+        VALUES ($1, 'member', 'trial', 'welcome_trial', $2, $3)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .bind(ends_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(inserted.map(|_| ends_at))
+}
+
 async fn find_or_create_weapp_user(
     tx: &mut Transaction<'_, Postgres>,
     appid: &str,
     openid: &str,
     unionid: Option<&str>,
     requested_nickname: Option<&str>,
-) -> Result<Uuid, ApiError> {
+) -> Result<(Uuid, bool), ApiError> {
     let weapp_uid = format!("{appid}:{openid}");
 
     if let Some(row) = sqlx::query(
@@ -199,7 +225,7 @@ async fn find_or_create_weapp_user(
             .await?;
         }
 
-        return Ok(user_id);
+        return Ok((user_id, false));
     }
 
     if let Some(uid) = unionid {
@@ -223,7 +249,7 @@ async fn find_or_create_weapp_user(
             .bind(json!({ "appid": appid }))
             .execute(&mut **tx)
             .await?;
-            return Ok(user_id);
+            return Ok((user_id, false));
         }
     }
 
@@ -265,13 +291,13 @@ async fn find_or_create_weapp_user(
         .await?;
     }
 
-    Ok(user_id)
+    Ok((user_id, true))
 }
 
 async fn find_or_create_email_user(
     tx: &mut Transaction<'_, Postgres>,
     email: &str,
-) -> Result<Uuid, ApiError> {
+) -> Result<(Uuid, bool), ApiError> {
     let email_uid = sha256_hex(email);
     if let Some(row) = sqlx::query(
         "SELECT user_id FROM identities WHERE provider = 'email' AND provider_uid = $1 FOR UPDATE",
@@ -287,7 +313,7 @@ async fn find_or_create_email_user(
         .bind(&email_uid)
         .execute(&mut **tx)
         .await?;
-        return Ok(user_id);
+        return Ok((user_id, false));
     }
 
     let domain_mask = mask_email(email);
@@ -309,7 +335,7 @@ async fn find_or_create_email_user(
     .execute(&mut **tx)
     .await?;
 
-    Ok(user_id)
+    Ok((user_id, true))
 }
 
 fn mask_email(email: &str) -> String {
@@ -602,7 +628,7 @@ pub async fn weapp_login(
     let wx = state.wechat.code2session(&req.code).await?;
 
     let mut tx = state.db.begin().await?;
-    let user_id = find_or_create_weapp_user(
+    let (user_id, is_new_user) = find_or_create_weapp_user(
         &mut tx,
         &wx.appid,
         &wx.openid,
@@ -610,6 +636,11 @@ pub async fn weapp_login(
         req.nickname.as_deref(),
     )
     .await?;
+    let trial_ends_at = if is_new_user {
+        grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
+    } else {
+        None
+    };
 
     let auth = issue_session(
         &mut tx,
@@ -626,6 +657,15 @@ pub async fn weapp_login(
     .await?;
 
     tx.commit().await?;
+    if let Some(ends_at) = trial_ends_at {
+        crate::services::messages::notify_welcome_trial(
+            &state.db,
+            user_id,
+            ends_at,
+            state.config.welcome_trial_days,
+        )
+        .await;
+    }
     Ok(auth)
 }
 
@@ -894,7 +934,7 @@ pub async fn confirm_qr_ticket(
             })?;
             let wx = state.wechat.code2session(code).await?;
             let mut tx = state.db.begin().await?;
-            let uid = find_or_create_weapp_user(
+            let (uid, is_new_user) = find_or_create_weapp_user(
                 &mut tx,
                 &wx.appid,
                 &wx.openid,
@@ -902,7 +942,21 @@ pub async fn confirm_qr_ticket(
                 None,
             )
             .await?;
+            let trial_ends_at = if is_new_user {
+                grant_welcome_trial_tx(&mut tx, uid, state.config.welcome_trial_days).await?
+            } else {
+                None
+            };
             tx.commit().await?;
+            if let Some(ends_at) = trial_ends_at {
+                crate::services::messages::notify_welcome_trial(
+                    &state.db,
+                    uid,
+                    ends_at,
+                    state.config.welcome_trial_days,
+                )
+                .await;
+            }
             uid
         }
     };
@@ -1295,7 +1349,12 @@ pub async fn email_verify(
     verify_email_otp(state, &email, &req.code, EmailOtpPurpose::Login, client_ip).await?;
 
     let mut tx = state.db.begin().await?;
-    let user_id = find_or_create_email_user(&mut tx, &email).await?;
+    let (user_id, is_new_user) = find_or_create_email_user(&mut tx, &email).await?;
+    let trial_ends_at = if is_new_user {
+        grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
+    } else {
+        None
+    };
     let auth = issue_session(
         &mut tx,
         state.ephemeral.as_ref(),
@@ -1310,6 +1369,15 @@ pub async fn email_verify(
     )
     .await?;
     tx.commit().await?;
+    if let Some(ends_at) = trial_ends_at {
+        crate::services::messages::notify_welcome_trial(
+            &state.db,
+            user_id,
+            ends_at,
+            state.config.welcome_trial_days,
+        )
+        .await;
+    }
 
     Ok(auth)
 }

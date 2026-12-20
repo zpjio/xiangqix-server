@@ -74,6 +74,8 @@ pub struct Config {
     pub expose_openapi: bool,
     /// Cross-address ceiling for email OTP sends per rolling hour. Minimum 1.
     pub email_otp_global_hourly_cap: u64,
+    /// Gentle welcome Pro trial duration in days granted once to brand-new accounts (0 disables).
+    pub welcome_trial_days: u32,
     pub features: MetaFeatureFlags,
     pub min_client_versions: MetaMinClientVersions,
     /// OSS 内网下载配置 — 全部设置后启用内网代理下载
@@ -121,6 +123,7 @@ impl Default for Config {
             trust_proxy: false,
             expose_openapi: true,
             email_otp_global_hourly_cap: 300,
+            welcome_trial_days: 7,
             features: MetaFeatureFlags {
                 sync_enabled: true,
                 ..MetaFeatureFlags::default()
@@ -178,6 +181,9 @@ impl Config {
         cfg.expose_openapi = env_bool("XQS_EXPOSE_OPENAPI", cfg.allow_dev_auth);
         if let Some(v) = env_u64("XQS_EMAIL_OTP_HOURLY_CAP") {
             cfg.email_otp_global_hourly_cap = v.max(1);
+        }
+        if let Some(v) = env_u64("XQS_WELCOME_TRIAL_DAYS") {
+            cfg.welcome_trial_days = u32::try_from(v.min(90)).unwrap_or(7);
         }
 
         cfg.wx_appid = env_non_empty("WX_APPID");
