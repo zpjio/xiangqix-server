@@ -1733,7 +1733,22 @@ pub async fn admin_update_plan(
         .map(str::to_string)
         .unwrap_or_else(|| before.name.clone());
     let next_active = input.active.unwrap_or(before.active);
+    if before.code == "free" && !next_active {
+        return Err(ApiError::bad_request(
+            "cannot_disable_free_plan",
+            "基础免费档位不可停用",
+        ));
+    }
     let next_features = input.features.unwrap_or_else(|| before.features.clone());
+    if next_features.max_synced_games == 0
+        || next_features.max_devices == 0
+        || next_features.snapshot_days == 0
+    {
+        return Err(ApiError::bad_request(
+            "invalid_plan_quotas",
+            "云棋谱上限、设备数与快照天数均须大于 0",
+        ));
+    }
     let features_json = serde_json::to_value(&next_features)
         .map_err(|e| ApiError::internal(format!("serialize plan features failed: {e}")))?;
 
