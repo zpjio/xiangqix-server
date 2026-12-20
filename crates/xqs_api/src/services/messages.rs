@@ -894,6 +894,127 @@ pub async fn admin_set_campaign_active(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiryReminderRunStats {
+    pub scanned_users: u32,
+    pub sent_messages: u32,
+}
+
+/// Scans active non-lifetime entitlements expiring within 7 days and sends calm, idempotent
+/// inbox reminders (trial <= 2d, paid <= 7d / <= 3d / <= 1d) with zero pushy popups.
+pub async fn run_gentle_expiry_reminders(
+    pool: &PgPool,
+) -> Result<ExpiryReminderRunStats, ApiError> {
+    let now = Utc::now();
+    let horizon = now + Duration::days(7);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            e.user_id,
+            MAX(e.ends_at) AS max_end,
+            BOOL_AND(e.source = 'trial') AS is_trial_only
+        FROM entitlements e
+        JOIN users u ON u.id = e.user_id AND u.status = 'active'
+        WHERE e.ends_at > $1
+          AND NOT EXISTS (
+              SELECT 1 FROM entitlements l
+              WHERE l.user_id = e.user_id AND l.ends_at IS NULL
+          )
+        GROUP BY e.user_id
+        HAVING MAX(e.ends_at) <= $2
+        LIMIT 500
+        "#,
+    )
+    .bind(now)
+    .bind(horizon)
+    .fetch_all(pool)
+    .await?;
+
+    let mut sent_messages: u32 = 0;
+    let mut conn = pool.acquire().await?;
+
+    for row in &rows {
+        let user_id: Uuid = row.get("user_id");
+        let max_end: DateTime<Utc> = row.get("max_end");
+        let is_trial_only: bool = row.get("is_trial_only");
+        let remaining_hours = (max_end - now).num_hours().max(0);
+        let utc8_date = (max_end + Duration::hours(8)).format("%Y-%m-%d");
+
+        let (bucket, title, body) = if is_trial_only {
+            if remaining_hours > 48 {
+                continue;
+            }
+            (
+                "trial_2d",
+                "Pro 新手体验即将结束",
+                format!(
+                    "您的 Pro 体验将于 {utc8_date} 到期并自动恢复免费账号，绝不会自动扣费。本地棋盘、引擎分析与棋谱库依然永久免费；如需继续使用多端云同步与更高 AI 额度，可随时按需开通。"
+                ),
+            )
+        } else if remaining_hours <= 24 {
+            (
+                "paid_1d",
+                "象棋X 会员将于明日到期",
+                format!(
+                    "您的会员权益将于 {utc8_date} 到期，到期后自动恢复免费版（不会自动扣费，云端历史棋谱仍安全保留）。如需续费可在账号设置中随时办理。"
+                ),
+            )
+        } else if remaining_hours <= 72 {
+            (
+                "paid_3d",
+                "象棋X 会员将于 3 天内到期",
+                format!(
+                    "您的会员权益将于 {utc8_date} 到期，到期不会自动扣费。如需延续云端同步与 AI 教练额度，可随时在账号面板续费。"
+                ),
+            )
+        } else {
+            (
+                "paid_7d",
+                "象棋X 会员到期提醒",
+                format!(
+                    "您的会员权益将于 {utc8_date} 到期，到期不会自动扣费。感谢您一直以来的支持，如需续费可随时按需办理。"
+                ),
+            )
+        };
+
+        let dedupe = format!("expiry_reminder:{user_id}:{bucket}:{utc8_date}");
+        let res = sqlx::query(
+            r#"
+            INSERT INTO user_messages (
+              user_id, category, title, body, platforms,
+              action_type, action_label, action_target, dedupe_key
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7)
+            ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(MessageCategory::System.as_str())
+        .bind(title)
+        .bind(&body)
+        .bind(&vec![
+            "desktop".to_string(),
+            "h5".to_string(),
+            "weapp".to_string(),
+        ])
+        .bind(MessageActionType::None.as_str())
+        .bind(&dedupe)
+        .execute(&mut *conn)
+        .await?;
+
+        if res.rows_affected() > 0 {
+            sent_messages += 1;
+        }
+    }
+
+    Ok(ExpiryReminderRunStats {
+        scanned_users: rows.len() as u32,
+        sent_messages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use xqs_domain::PlanFeatures;

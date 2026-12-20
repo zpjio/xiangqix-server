@@ -686,7 +686,7 @@ async fn bind_referral_internal(
     .bind(inviter_user_id)
     .bind(invitee_user_id)
     .bind(&formatted)
-    .bind(inviter_days.max(1))
+    .bind(inviter_days)
     .bind(invitee_days)
     .execute(&mut *tx)
     .await?;
@@ -740,6 +740,15 @@ async fn bind_referral_internal(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/me/referral",
+    tag = "Account",
+    responses(
+        (status = 200, description = "User referral summary", body = ReferralSummaryResponse),
+        (status = 401, description = "Unauthorized", body = ProblemDetails)
+    )
+)]
 pub async fn get_referral(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -792,6 +801,17 @@ pub async fn get_referral(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/me/referral/bind",
+    tag = "Account",
+    request_body = BindReferralRequest,
+    responses(
+        (status = 200, description = "Referral code bound", body = BindReferralResponse),
+        (status = 400, description = "Invalid referral code", body = ProblemDetails),
+        (status = 409, description = "Referral already bound", body = ProblemDetails)
+    )
+)]
 pub async fn bind_referral(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -801,6 +821,15 @@ pub async fn bind_referral(
     Ok(Json(res))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/me/credits",
+    tag = "Account",
+    responses(
+        (status = 200, description = "AI compute credit wallet and ledger", body = CreditWalletResponse),
+        (status = 401, description = "Unauthorized", body = ProblemDetails)
+    )
+)]
 pub async fn get_credits(
     State(state): State<AppState>,
     auth: AuthUser,

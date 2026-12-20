@@ -353,6 +353,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::admin::admin_direct_message),
         )
         .route(
+            "/v1/admin/messages/run-expiry-reminders",
+            post(routes::admin::admin_run_expiry_reminders),
+        )
+        .route(
             "/v1/admin/messages/campaigns/{campaign_id}",
             axum::routing::patch(routes::admin::admin_patch_campaign),
         )

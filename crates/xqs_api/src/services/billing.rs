@@ -867,6 +867,25 @@ pub async fn settle_dolopay_webhook(
         .execute(&mut *tx)
         .await;
 
+        // Safely roll back SKU stock_sold & coupon used_count when a paid order is refunded.
+        let _ = sqlx::query(
+            "UPDATE billing_skus SET stock_sold = GREATEST(stock_sold - 1, 0), updated_at = now() WHERE code = $1",
+        )
+        .bind(&sku_code)
+        .execute(&mut *tx)
+        .await;
+
+        let _ = sqlx::query(
+            r#"
+            UPDATE billing_coupons
+            SET used_count = GREATEST(used_count - 1, 0), updated_at = now()
+            WHERE id IN (SELECT coupon_id FROM billing_coupon_redemptions WHERE order_id = $1)
+            "#,
+        )
+        .bind(order_id)
+        .execute(&mut *tx)
+        .await;
+
         sqlx::query(
             r#"
             INSERT INTO audit_log (user_id, actor, action, detail)

@@ -1679,11 +1679,25 @@ pub async fn update_profile(
         }
     }
 
+    let acquisition_channel = req
+        .acquisition_channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(48)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+
     sqlx::query(
         r#"
         UPDATE users
         SET nickname = COALESCE($2, nickname),
             avatar_url = COALESCE($3, avatar_url),
+            acquisition_channel = COALESCE(acquisition_channel, $4),
             updated_at = now()
         WHERE id = $1
         "#,
@@ -1691,6 +1705,7 @@ pub async fn update_profile(
     .bind(user_id)
     .bind(nickname)
     .bind(avatar_url)
+    .bind(acquisition_channel)
     .execute(pool)
     .await?;
 
