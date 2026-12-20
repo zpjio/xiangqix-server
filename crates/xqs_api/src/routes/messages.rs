@@ -111,3 +111,49 @@ pub async fn delete_message(
     msg_svc::delete_user_message(&state.db, auth.user_id, source, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[utoipa::path(
+    post,
+    path = "/v1/messages/subscribe",
+    tag = "Messages",
+    request_body = msg_svc::ReportWeappSubscriptionsRequest,
+    responses(
+        (status = 200, description = "WeChat Mini Program subscriptions recorded", body = msg_svc::ReportWeappSubscriptionsResponse),
+        (status = 400, description = "Invalid subscription payload", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails)
+    )
+)]
+pub async fn report_weapp_subscribe(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<msg_svc::ReportWeappSubscriptionsRequest>,
+) -> Result<Json<msg_svc::ReportWeappSubscriptionsResponse>, ApiError> {
+    let recorded = msg_svc::record_weapp_subscriptions(&state.db, auth.user_id, req).await?;
+    Ok(Json(msg_svc::ReportWeappSubscriptionsResponse {
+        ok: true,
+        recorded,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/messages/handoff",
+    tag = "Messages",
+    request_body = msg_svc::DesktopHandoffRequest,
+    responses(
+        (status = 200, description = "Desktop handoff message queued", body = msg_svc::DesktopHandoffResponse),
+        (status = 400, description = "Invalid PGN payload", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails)
+    )
+)]
+pub async fn create_desktop_handoff(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<msg_svc::DesktopHandoffRequest>,
+) -> Result<Json<msg_svc::DesktopHandoffResponse>, ApiError> {
+    let message_id = msg_svc::create_desktop_handoff_message(&state.db, auth.user_id, req).await?;
+    Ok(Json(msg_svc::DesktopHandoffResponse {
+        ok: true,
+        message_id,
+    }))
+}
