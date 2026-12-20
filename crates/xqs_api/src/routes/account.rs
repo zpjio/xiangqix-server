@@ -12,8 +12,10 @@ use sqlx::Row;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use xq_sync_proto::{
+    BindReferralRequest, BindReferralResponse, CreditLedgerEntryDto, CreditWalletResponse,
     DevicesResponse, EntitlementsResponse, PlanFeaturesDto, ProblemDetails, RedeemRequest,
-    RedeemResponse, UpdateProfileRequest, UsageDto, UserProfile,
+    RedeemResponse, ReferralRecordDto, ReferralSummaryResponse, UpdateProfileRequest, UsageDto,
+    UserProfile,
 };
 
 use crate::error::ApiError;
@@ -28,6 +30,9 @@ use crate::state::AppState;
 const REDEEM_RL_WINDOW_SEC: u64 = 600;
 const REDEEM_RL_PER_USER: i64 = 10;
 const REDEEM_RL_PER_IP: i64 = 30;
+const REFERRAL_REWARD_DAYS: i32 = 7;
+const REFERRAL_BONUS_CREDITS: i64 = 20;
+const REFERRAL_MAX_ANNUAL_REWARDS: i64 = 12;
 
 pub const ENTITLEMENT_TOKEN_HEADER: HeaderName =
     HeaderName::from_static("x-xiangqix-entitlement-token");
@@ -180,6 +185,45 @@ pub async fn get_entitlements(
         }
     }
 
+    let referral_code = ensure_user_referral_code(&state.db, auth.user_id).await.ok();
+    let referred_by_bound: bool = sqlx::query_scalar(
+        "SELECT referred_by_user_id IS NOT NULL FROM users WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    let (referral_count, referral_reward_days): (u32, u32) = sqlx::query(
+        r#"
+        SELECT COUNT(*)::BIGINT AS cnt, COALESCE(SUM(inviter_days), 0)::BIGINT AS days
+        FROM referral_rewards
+        WHERE inviter_user_id = $1
+        "#,
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .map(|r| {
+        (
+            r.get::<i64, _>("cnt").max(0) as u32,
+            r.get::<i64, _>("days").max(0) as u32,
+        )
+    })
+    .unwrap_or((0, 0));
+    let ai_credits_balance: i64 = sqlx::query_scalar(
+        "SELECT balance FROM user_credit_wallets WHERE user_id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0);
+
     Ok((
         headers,
         Json(EntitlementsResponse {
@@ -192,6 +236,11 @@ pub async fn get_entitlements(
                 active_devices,
                 vision_used_today,
             },
+            referral_code,
+            referred_by_bound,
+            referral_count,
+            referral_reward_days,
+            ai_credits_balance,
         }),
     ))
 }
@@ -261,6 +310,15 @@ pub async fn redeem_code(
             "invalid_redeem_code",
             "兑换码格式无效",
         ));
+    }
+    // Seamlessly route `REF-...` friend referral codes through the bilateral referral engine.
+    if normalized.starts_with("REF") && normalized.len() >= 11 {
+        let bound = bind_referral_internal(&state, auth.user_id, &req.code).await?;
+        return Ok(Json(RedeemResponse {
+            redeemed: bound.bound,
+            plan_code: "member".to_string(),
+            expires_at: bound.expires_at,
+        }));
     }
     let code_hash = Sha256::digest(normalized.as_bytes()).to_vec();
     let now = Utc::now();
@@ -405,4 +463,384 @@ pub async fn redeem_code(
         plan_code,
         expires_at: Some(ends_at.timestamp_millis()),
     }))
+}
+
+fn format_referral_code(raw: &str) -> String {
+    let norm = normalize_redeem_code(raw);
+    let body = norm.strip_prefix("REF").unwrap_or(&norm);
+    format!("REF-{body}")
+}
+
+fn mask_nickname(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().chars().collect();
+    match chars.len() {
+        0 => "棋友".to_string(),
+        1 => format!("{}*", chars[0]),
+        2 => format!("{}*", chars[0]),
+        _ => format!("{}***{}", chars[0], chars[chars.len() - 1]),
+    }
+}
+
+async fn ensure_user_referral_code(pool: &sqlx::PgPool, user_id: Uuid) -> Result<String, ApiError> {
+    if let Some(existing) = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT referral_code FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten()
+    {
+        return Ok(existing);
+    }
+
+    // Deterministic 8-char uppercase code derived from SHA-256(user_id), retrying with salt on rare collision.
+    for attempt in 0u32..4 {
+        let digest = Sha256::digest(format!("xq-ref:{user_id}:{attempt}").as_bytes());
+        let suffix: String = digest[..4]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        let candidate = format!("REF-{suffix}");
+        let res = sqlx::query(
+            r#"
+            UPDATE users
+            SET referral_code = COALESCE(referral_code, $2), updated_at = now()
+            WHERE id = $1
+            RETURNING referral_code
+            "#,
+        )
+        .bind(user_id)
+        .bind(&candidate)
+        .fetch_optional(pool)
+        .await;
+        match res {
+            Ok(Some(row)) => {
+                if let Some(code) = row.get::<Option<String>, _>("referral_code") {
+                    return Ok(code);
+                }
+            }
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+
+    Err(ApiError::internal("无法生成专属邀请码"))
+}
+
+async fn grant_referral_bonus_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    days: i32,
+    credits: i64,
+    ref_id: &str,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, ApiError> {
+    let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+        r#"
+        SELECT MAX(ends_at)
+        FROM entitlements
+        WHERE user_id = $1 AND plan_code = 'member' AND ends_at > $2
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let start_base = current_max_end.unwrap_or(now);
+    let ends_at = start_base + Duration::days(i64::from(days));
+
+    sqlx::query(
+        r#"
+        INSERT INTO entitlements (user_id, plan_code, starts_at, ends_at, source, note)
+        VALUES ($1, 'member', $2, $3, 'referral', $4)
+        "#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .bind(ends_at)
+    .bind(format!("棋友邀请赠送 {days} 天 Pro 体验 ({ref_id})"))
+    .execute(&mut **tx)
+    .await?;
+
+    if credits > 0 {
+        let new_balance: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO user_credit_wallets (user_id, balance, updated_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO UPDATE
+            SET balance = user_credit_wallets.balance + EXCLUDED.balance,
+                updated_at = EXCLUDED.updated_at
+            RETURNING balance
+            "#,
+        )
+        .bind(user_id)
+        .bind(credits)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO credit_ledger (user_id, delta, balance_after, reason, ref_id)
+            VALUES ($1, $2, $3, 'referral_bonus', $4)
+            ON CONFLICT (user_id, ref_id) WHERE ref_id IS NOT NULL DO NOTHING
+            "#,
+        )
+        .bind(user_id)
+        .bind(credits)
+        .bind(new_balance)
+        .bind(ref_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(ends_at)
+}
+
+async fn bind_referral_internal(
+    state: &AppState,
+    invitee_user_id: Uuid,
+    raw_code: &str,
+) -> Result<BindReferralResponse, ApiError> {
+    let formatted = format_referral_code(raw_code);
+    if formatted.len() < 10 || formatted.len() > 32 {
+        return Err(ApiError::bad_request("invalid_referral_code", "邀请码格式无效"));
+    }
+
+    let now = Utc::now();
+    let mut tx = state.db.begin().await?;
+
+    let inviter_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE referral_code = $1 AND status = 'active'",
+    )
+    .bind(&formatted)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(inviter_user_id) = inviter_id else {
+        return Err(ApiError::bad_request("referral_code_not_found", "邀请码不存在或已失效"));
+    };
+    if inviter_user_id == invitee_user_id {
+        return Err(ApiError::bad_request("self_referral_not_allowed", "不能绑定自己的邀请码"));
+    }
+
+    let already_bound: Option<Uuid> = sqlx::query_scalar(
+        "SELECT referred_by_user_id FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(invitee_user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    if already_bound.is_some() {
+        return Err(ApiError::conflict("referral_already_bound", "该账号已绑定过棋友邀请码"));
+    }
+
+    // Prevent mutual referral loops (A invites B while B already invited A).
+    let inviter_referred_by: Option<Uuid> = sqlx::query_scalar(
+        "SELECT referred_by_user_id FROM users WHERE id = $1",
+    )
+    .bind(inviter_user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    if inviter_referred_by == Some(invitee_user_id) {
+        return Err(ApiError::bad_request("mutual_referral_not_allowed", "不能互相绑定邀请码"));
+    }
+
+    // Annual cap per inviter to prevent farming while keeping rewards generous for real players.
+    let annual_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::BIGINT
+        FROM referral_rewards
+        WHERE inviter_user_id = $1 AND created_at > $2
+        "#,
+    )
+    .bind(inviter_user_id)
+    .bind(now - Duration::days(365))
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let inviter_days = if annual_count < REFERRAL_MAX_ANNUAL_REWARDS {
+        REFERRAL_REWARD_DAYS
+    } else {
+        0
+    };
+    let invitee_days = REFERRAL_REWARD_DAYS;
+
+    sqlx::query(
+        "UPDATE users SET referred_by_user_id = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(invitee_user_id)
+    .bind(inviter_user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO referral_rewards (inviter_user_id, invitee_user_id, referral_code, inviter_days, invitee_days, status)
+        VALUES ($1, $2, $3, $4, $5, 'rewarded')
+        "#,
+    )
+    .bind(inviter_user_id)
+    .bind(invitee_user_id)
+    .bind(&formatted)
+    .bind(inviter_days.max(1))
+    .bind(invitee_days)
+    .execute(&mut *tx)
+    .await?;
+
+    let ref_key = format!("ref:{inviter_user_id}:{invitee_user_id}");
+    let invitee_ends_at = grant_referral_bonus_tx(
+        &mut tx,
+        invitee_user_id,
+        invitee_days,
+        REFERRAL_BONUS_CREDITS,
+        &format!("{ref_key}:invitee"),
+        now,
+    )
+    .await?;
+
+    if inviter_days > 0 {
+        let _ = grant_referral_bonus_tx(
+            &mut tx,
+            inviter_user_id,
+            inviter_days,
+            REFERRAL_BONUS_CREDITS,
+            &format!("{ref_key}:inviter"),
+            now,
+        )
+        .await?;
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO audit_log (user_id, actor, action, detail)
+        VALUES ($1, 'user', 'referral_bound', $2)
+        "#,
+    )
+    .bind(invitee_user_id)
+    .bind(json!({
+        "inviterUserId": inviter_user_id,
+        "referralCode": formatted,
+        "inviterDays": inviter_days,
+        "inviteeDays": invitee_days,
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(BindReferralResponse {
+        bound: true,
+        inviter_days: inviter_days.max(0) as u32,
+        invitee_days: invitee_days.max(0) as u32,
+        expires_at: Some(invitee_ends_at.timestamp_millis()),
+    })
+}
+
+pub async fn get_referral(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<ReferralSummaryResponse>, ApiError> {
+    let referral_code = ensure_user_referral_code(&state.db, auth.user_id).await?;
+    let referred_by_bound: bool = sqlx::query_scalar(
+        "SELECT referred_by_user_id IS NOT NULL FROM users WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(false);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT r.inviter_days, r.created_at, COALESCE(u.nickname, '棋友') AS nickname
+        FROM referral_rewards r
+        JOIN users u ON u.id = r.invitee_user_id
+        WHERE r.inviter_user_id = $1
+        ORDER BY r.created_at DESC
+        LIMIT 30
+        "#,
+    )
+    .bind(auth.user_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut records = Vec::with_capacity(rows.len());
+    let mut total_days: u32 = 0;
+    for r in &rows {
+        let d = r.get::<i32, _>("inviter_days").max(0) as u32;
+        total_days = total_days.saturating_add(d);
+        let created_at: DateTime<Utc> = r.get("created_at");
+        let nick: String = r.get("nickname");
+        records.push(ReferralRecordDto {
+            invitee_nickname_masked: mask_nickname(&nick),
+            reward_days: d,
+            created_at: created_at.timestamp_millis(),
+        });
+    }
+
+    Ok(Json(ReferralSummaryResponse {
+        referral_code,
+        referred_by_bound,
+        referral_count: records.len() as u32,
+        referral_reward_days: total_days,
+        max_annual_referrals: REFERRAL_MAX_ANNUAL_REWARDS as u32,
+        reward_days_per_referral: REFERRAL_REWARD_DAYS as u32,
+        records,
+    }))
+}
+
+pub async fn bind_referral(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<BindReferralRequest>,
+) -> Result<Json<BindReferralResponse>, ApiError> {
+    let res = bind_referral_internal(&state, auth.user_id, &req.code).await?;
+    Ok(Json(res))
+}
+
+pub async fn get_credits(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<CreditWalletResponse>, ApiError> {
+    let balance: i64 = sqlx::query_scalar(
+        "SELECT balance FROM user_credit_wallets WHERE user_id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(0);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, delta, balance_after, reason, ref_id, created_at
+        FROM credit_ledger
+        WHERE user_id = $1
+        ORDER BY created_at DESC
+        LIMIT 20
+        "#,
+    )
+    .bind(auth.user_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let entries = rows
+        .into_iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let created_at: DateTime<Utc> = r.get("created_at");
+            CreditLedgerEntryDto {
+                id: id.to_string(),
+                delta: r.get("delta"),
+                balance_after: r.get("balance_after"),
+                reason: r.get("reason"),
+                ref_id: r.get("ref_id"),
+                created_at: created_at.timestamp_millis(),
+            }
+        })
+        .collect();
+
+    Ok(Json(CreditWalletResponse { balance, entries }))
 }

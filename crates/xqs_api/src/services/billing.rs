@@ -265,14 +265,43 @@ pub async fn create_order(
     let expires_at = DateTime::<Utc>::from_timestamp_millis(created.expires_at)
         .unwrap_or_else(|| now + Duration::minutes(15));
 
+    // Resolve KOL/streamer affiliate attribution: coupon match takes precedence over download acquisition channel.
+    let mut affiliate_code: Option<String> = None;
+    if let Some(code) = coupon_code_norm.as_deref() {
+        affiliate_code = sqlx::query_scalar(
+            "SELECT code FROM affiliate_partners WHERE enabled = TRUE AND coupon_code = $1 LIMIT 1",
+        )
+        .bind(code)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    }
+    if affiliate_code.is_none() {
+        affiliate_code = sqlx::query_scalar(
+            r#"
+            SELECT ap.code
+            FROM users u
+            JOIN affiliate_partners ap ON ap.download_channel_code = u.acquisition_channel
+            WHERE u.id = $1 AND ap.enabled = TRUE
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    }
+
     sqlx::query(
         r#"
         INSERT INTO billing_orders (
           id, out_trade_no, user_id, sku_code, sku_name, plan_code, duration_days,
-          amount_cents, coupon_code, discount_cents, channel, provider, provider_order_id,
+          amount_cents, coupon_code, discount_cents, affiliate_code, channel, provider, provider_order_id,
           remark_code, cashier_url, status, expires_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $14, $15, $9, 'dolopay', $10, $11, $12, 'pending', $13)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $14, $15, $16, $9, 'dolopay', $10, $11, $12, 'pending', $13)
         "#,
     )
     .bind(order_id)
@@ -290,6 +319,7 @@ pub async fn create_order(
     .bind(expires_at)
     .bind(coupon_code_norm.as_deref())
     .bind(discount_cents)
+    .bind(affiliate_code.as_deref())
     .execute(&state.db)
     .await?;
 
@@ -519,7 +549,7 @@ pub async fn settle_dolopay_webhook(
     let order_row = sqlx::query(
         r#"
         SELECT id, user_id, sku_code, plan_code, duration_days, amount_cents,
-               channel, provider_order_id, entitlement_id, status
+               channel, provider_order_id, entitlement_id, status, affiliate_code
         FROM billing_orders
         WHERE out_trade_no = $1
         FOR UPDATE
@@ -540,6 +570,7 @@ pub async fn settle_dolopay_webhook(
     let stored_provider_order_id: Option<String> = order_row.get("provider_order_id");
     let existing_entitlement_id: Option<Uuid> = order_row.get("entitlement_id");
     let current_status: String = order_row.get("status");
+    let affiliate_code: Option<String> = order_row.get("affiliate_code");
 
     // 3. Cross-check provider_order_id, channel, nominal & actual amount, and attach binding.
     if let Some(expected_pid) = stored_provider_order_id.as_deref() {
@@ -736,6 +767,38 @@ pub async fn settle_dolopay_webhook(
             .execute(&mut *tx)
             .await;
 
+            // Record CPS affiliate commission when order is attributed to an enabled partner.
+            if let Some(ref partner_code) = affiliate_code {
+                if let Ok(Some(bps)) = sqlx::query_scalar::<_, i32>(
+                    "SELECT commission_bps FROM affiliate_partners WHERE code = $1 AND enabled = TRUE",
+                )
+                .bind(partner_code)
+                .fetch_optional(&mut *tx)
+                .await
+                {
+                    let commission_cents =
+                        ((i64::from(expected_amount_cents) * i64::from(bps)) / 10_000) as i32;
+                    let _ = sqlx::query(
+                        r#"
+                        INSERT INTO affiliate_commissions (
+                            partner_code, order_id, user_id, order_amount_cents,
+                            commission_bps, commission_cents, status
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+                        ON CONFLICT (order_id) DO NOTHING
+                        "#,
+                    )
+                    .bind(partner_code)
+                    .bind(order_id)
+                    .bind(user_id)
+                    .bind(expected_amount_cents)
+                    .bind(bps)
+                    .bind(commission_cents)
+                    .execute(&mut *tx)
+                    .await;
+                }
+            }
+
             granted_entitlement = true;
         } else {
             sqlx::query(
@@ -795,6 +858,14 @@ pub async fn settle_dolopay_webhook(
             .execute(&mut *tx)
             .await?;
         }
+
+        // Reverse any unsettled CPS affiliate commission tied to the refunded order.
+        let _ = sqlx::query(
+            "UPDATE affiliate_commissions SET status = 'reversed' WHERE order_id = $1 AND status = 'pending'",
+        )
+        .bind(order_id)
+        .execute(&mut *tx)
+        .await;
 
         sqlx::query(
             r#"
@@ -1789,5 +1860,327 @@ pub async fn admin_create_coupon(
         per_user_limit,
         campaign_tag: input.campaign_tag.trim().to_string(),
         active: true,
+    })
+}
+
+// =========================================================================
+// P2: KOL/Streamer CPS Affiliates & AI Compute Credits Admin Services
+// =========================================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAffiliatePartnerDto {
+    pub code: String,
+    pub partner_name: String,
+    pub download_channel_code: Option<String>,
+    pub coupon_code: Option<String>,
+    pub commission_bps: i32,
+    pub enabled: bool,
+    pub notes: Option<String>,
+    pub total_orders: i64,
+    pub pending_commission_cents: i64,
+    pub settled_commission_cents: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUpsertAffiliateInput {
+    pub code: String,
+    pub partner_name: String,
+    #[serde(default)]
+    pub download_channel_code: Option<String>,
+    #[serde(default)]
+    pub coupon_code: Option<String>,
+    pub commission_bps: i32,
+    #[serde(default = "default_true_p2")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+fn default_true_p2() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAffiliateCommissionDto {
+    pub id: Uuid,
+    pub partner_code: String,
+    pub order_id: Uuid,
+    pub user_id: Uuid,
+    pub order_amount_cents: i32,
+    pub commission_bps: i32,
+    pub commission_cents: i32,
+    pub status: String,
+    pub created_at: i64,
+    pub settled_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAdjustCreditsInput {
+    pub delta: i64,
+    pub reason: String,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAdjustCreditsResponse {
+    pub user_id: Uuid,
+    pub delta: i64,
+    pub balance_after: i64,
+}
+
+pub async fn admin_list_affiliates(
+    pool: &PgPool,
+) -> Result<Vec<AdminAffiliatePartnerDto>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            ap.code,
+            ap.partner_name,
+            ap.download_channel_code,
+            ap.coupon_code,
+            ap.commission_bps,
+            ap.enabled,
+            ap.notes,
+            COUNT(ac.id) FILTER (WHERE ac.status != 'reversed')::BIGINT AS total_orders,
+            COALESCE(SUM(ac.commission_cents) FILTER (WHERE ac.status = 'pending'), 0)::BIGINT AS pending_cents,
+            COALESCE(SUM(ac.commission_cents) FILTER (WHERE ac.status = 'settled'), 0)::BIGINT AS settled_cents
+        FROM affiliate_partners ap
+        LEFT JOIN affiliate_commissions ac ON ac.partner_code = ap.code
+        GROUP BY ap.code
+        ORDER BY ap.created_at DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| AdminAffiliatePartnerDto {
+            code: r.get("code"),
+            partner_name: r.get("partner_name"),
+            download_channel_code: r.get("download_channel_code"),
+            coupon_code: r.get("coupon_code"),
+            commission_bps: r.get("commission_bps"),
+            enabled: r.get("enabled"),
+            notes: r.get("notes"),
+            total_orders: r.get("total_orders"),
+            pending_commission_cents: r.get("pending_cents"),
+            settled_commission_cents: r.get("settled_cents"),
+        })
+        .collect())
+}
+
+pub async fn admin_upsert_affiliate(
+    pool: &PgPool,
+    input: AdminUpsertAffiliateInput,
+) -> Result<AdminAffiliatePartnerDto, ApiError> {
+    let code = input.code.trim().to_ascii_uppercase();
+    if code.len() < 2 || code.len() > 48 {
+        return Err(ApiError::bad_request("invalid_affiliate_code", "分销合作方编码长度须在 2-48 字符之间"));
+    }
+    let partner_name = input.partner_name.trim().to_string();
+    if partner_name.is_empty() {
+        return Err(ApiError::bad_request("invalid_partner_name", "合作方名称不能为空"));
+    }
+    if !(0..=5000).contains(&input.commission_bps) {
+        return Err(ApiError::bad_request("invalid_commission_bps", "佣金比例须在 0 - 5000 bps (0%-50%) 之间"));
+    }
+    let coupon_code = input
+        .coupon_code
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let channel_code = input
+        .download_channel_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    sqlx::query(
+        r#"
+        INSERT INTO affiliate_partners (
+            code, partner_name, download_channel_code, coupon_code, commission_bps, enabled, notes, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+        ON CONFLICT (code) DO UPDATE
+        SET partner_name = EXCLUDED.partner_name,
+            download_channel_code = EXCLUDED.download_channel_code,
+            coupon_code = EXCLUDED.coupon_code,
+            commission_bps = EXCLUDED.commission_bps,
+            enabled = EXCLUDED.enabled,
+            notes = EXCLUDED.notes,
+            updated_at = now()
+        "#,
+    )
+    .bind(&code)
+    .bind(&partner_name)
+    .bind(channel_code.as_deref())
+    .bind(coupon_code.as_deref())
+    .bind(input.commission_bps)
+    .bind(input.enabled)
+    .bind(input.notes.as_deref())
+    .execute(pool)
+    .await?;
+
+    let list = admin_list_affiliates(pool).await?;
+    list.into_iter()
+        .find(|p| p.code == code)
+        .ok_or_else(|| ApiError::internal("保存分销合作方后未能读回记录"))
+}
+
+pub async fn admin_list_affiliate_commissions(
+    pool: &PgPool,
+    partner_code: Option<&str>,
+) -> Result<Vec<AdminAffiliateCommissionDto>, ApiError> {
+    let rows = if let Some(pc) = partner_code.map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query(
+            r#"
+            SELECT id, partner_code, order_id, user_id, order_amount_cents,
+                   commission_bps, commission_cents, status, created_at, settled_at
+            FROM affiliate_commissions
+            WHERE partner_code = $1
+            ORDER BY created_at DESC
+            LIMIT 200
+            "#,
+        )
+        .bind(pc.to_ascii_uppercase())
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT id, partner_code, order_id, user_id, order_amount_cents,
+                   commission_bps, commission_cents, status, created_at, settled_at
+            FROM affiliate_commissions
+            ORDER BY created_at DESC
+            LIMIT 200
+            "#,
+        )
+        .fetch_all(pool)
+        .await?
+    };
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let created_at: DateTime<Utc> = r.get("created_at");
+            let settled_at: Option<DateTime<Utc>> = r.get("settled_at");
+            AdminAffiliateCommissionDto {
+                id: r.get("id"),
+                partner_code: r.get("partner_code"),
+                order_id: r.get("order_id"),
+                user_id: r.get("user_id"),
+                order_amount_cents: r.get("order_amount_cents"),
+                commission_bps: r.get("commission_bps"),
+                commission_cents: r.get("commission_cents"),
+                status: r.get("status"),
+                created_at: created_at.timestamp_millis(),
+                settled_at: settled_at.map(|dt| dt.timestamp_millis()),
+            }
+        })
+        .collect())
+}
+
+pub async fn admin_adjust_user_credits(
+    pool: &PgPool,
+    user_id: Uuid,
+    input: AdminAdjustCreditsInput,
+) -> Result<AdminAdjustCreditsResponse, ApiError> {
+    if input.delta == 0 {
+        return Err(ApiError::bad_request("invalid_credit_delta", "积分变动值不能为 0"));
+    }
+    let reason = input.reason.trim();
+    if reason.is_empty() || reason.len() > 120 {
+        return Err(ApiError::bad_request("invalid_credit_reason", "积分变动原因长度须在 1-120 字符之间"));
+    }
+    let ref_id = input
+        .ref_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut tx = pool.begin().await?;
+    let user_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if user_exists.is_none() {
+        return Err(ApiError::not_found("user_not_found", "用户不存在"));
+    }
+
+    if let Some(ref rid) = ref_id {
+        if let Some(existing_bal) = sqlx::query_scalar::<_, i64>(
+            "SELECT balance_after FROM credit_ledger WHERE user_id = $1 AND ref_id = $2",
+        )
+        .bind(user_id)
+        .bind(rid)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(AdminAdjustCreditsResponse {
+                user_id,
+                delta: 0,
+                balance_after: existing_bal,
+            });
+        }
+    }
+
+    let current_bal: i64 = sqlx::query_scalar(
+        "SELECT balance FROM user_credit_wallets WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(0);
+
+    let next_bal = current_bal + input.delta;
+    if next_bal < 0 {
+        return Err(ApiError::bad_request(
+            "insufficient_credits",
+            format!("扣减后积分余额不足（当前 {current_bal}）"),
+        ));
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO user_credit_wallets (user_id, balance, updated_at)
+        VALUES ($1, $2, now())
+        ON CONFLICT (user_id) DO UPDATE
+        SET balance = EXCLUDED.balance, updated_at = now()
+        "#,
+    )
+    .bind(user_id)
+    .bind(next_bal)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO credit_ledger (user_id, delta, balance_after, reason, ref_id)
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(user_id)
+    .bind(input.delta)
+    .bind(next_bal)
+    .bind(reason)
+    .bind(ref_id.as_deref())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(AdminAdjustCreditsResponse {
+        user_id,
+        delta: input.delta,
+        balance_after: next_bal,
     })
 }
