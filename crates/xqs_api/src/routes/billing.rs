@@ -12,7 +12,8 @@ use serde_json::json;
 use uuid::Uuid;
 use xq_sync_proto::{
     BillingChannel, BillingOrderDto, BillingOrdersListResponse, BillingSkusResponse,
-    CreateOrderRequest, MarkPaidResponse, ProblemDetails,
+    CouponPreviewRequest, CouponPreviewResponse, CreateOrderRequest, MarkPaidResponse,
+    ProblemDetails,
 };
 
 use crate::error::ApiError;
@@ -33,10 +34,32 @@ pub async fn list_skus(
     State(state): State<AppState>,
 ) -> Result<Json<BillingSkusResponse>, ApiError> {
     let skus = billing_svc::list_active_skus(&state.db).await?;
+    let plans = billing_svc::list_public_catalog_plans(&state.db).await?;
     Ok(Json(BillingSkusResponse {
         skus,
         channels: vec![BillingChannel::Alipay, BillingChannel::Wechat],
+        plans,
     }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/billing/coupons/preview",
+    tag = "Billing",
+    request_body = CouponPreviewRequest,
+    responses(
+        (status = 200, description = "Coupon discount preview", body = CouponPreviewResponse),
+        (status = 400, description = "Invalid coupon or SKU", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails)
+    )
+)]
+pub async fn preview_coupon(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CouponPreviewRequest>,
+) -> Result<Json<CouponPreviewResponse>, ApiError> {
+    let res = billing_svc::preview_coupon(&state.db, auth.user_id, &req.sku_code, &req.coupon_code).await?;
+    Ok(Json(res))
 }
 
 #[utoipa::path(

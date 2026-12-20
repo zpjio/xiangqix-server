@@ -8,9 +8,10 @@ use serde_json::json;
 use sqlx::{PgPool, Postgres, Row};
 use uuid::Uuid;
 use xq_sync_proto::{
-    BillingChannel, BillingOrderDto, BillingOrderStatus, CreateOrderRequest, MarkPaidResponse,
-    SkuDto,
+    BillingChannel, BillingOrderDto, BillingOrderStatus, CatalogPlanDto, CouponPreviewResponse,
+    CreateOrderRequest, MarkPaidResponse, PlanFeaturesDto, SkuDto,
 };
+use xqs_domain::PlanFeatures;
 
 use crate::error::ApiError;
 use crate::providers::dolopay::{DoloPayCreateOrderParams, DoloPayWebhookPayload};
@@ -68,7 +69,11 @@ pub async fn list_active_skus(pool: &PgPool) -> Result<Vec<SkuDto>, ApiError> {
           COALESCE((p.features->>'link_auto_play')::boolean, false) AS includes_link_auto_play
         FROM billing_skus s
         JOIN plans p ON p.code = s.plan_code
-        WHERE s.active = true AND p.active = true
+        WHERE s.active = true
+          AND p.active = true
+          AND (s.starts_at IS NULL OR s.starts_at <= now())
+          AND (s.ends_at IS NULL OR s.ends_at > now())
+          AND (s.stock_limit IS NULL OR s.stock_sold < s.stock_limit)
         ORDER BY s.sort_order ASC, s.price_cents ASC
         "#,
     )
@@ -142,7 +147,11 @@ pub async fn create_order(
         r#"
         SELECT code, name, plan_code, duration_days, price_cents
         FROM billing_skus
-        WHERE code = $1 AND active = true
+        WHERE code = $1
+          AND active = true
+          AND (starts_at IS NULL OR starts_at <= now())
+          AND (ends_at IS NULL OR ends_at > now())
+          AND (stock_limit IS NULL OR stock_sold < stock_limit)
         "#,
     )
     .bind(req.sku_code.trim())
@@ -154,7 +163,21 @@ pub async fn create_order(
     let sku_name: String = sku_row.get("name");
     let plan_code: String = sku_row.get("plan_code");
     let duration_days: Option<i32> = sku_row.get("duration_days");
-    let amount_cents: i32 = sku_row.get("price_cents");
+    let base_price_cents: i32 = sku_row.get("price_cents");
+
+    let coupon_code_norm = req
+        .coupon_code
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    let (applied_coupon_id, discount_cents, amount_cents) = match coupon_code_norm.as_deref() {
+        Some(code) => {
+            let eval = evaluate_coupon(&state.db, user_id, &sku_code, base_price_cents, code).await?;
+            (Some(eval.coupon_id), eval.discount_cents, eval.final_cents)
+        }
+        None => (None, 0, base_price_cents),
+    };
 
     // Reuse an existing unexpired pending order for the same SKU + channel to prevent flooding DoloPay.
     let existing_same = sqlx::query(
@@ -166,6 +189,7 @@ pub async fn create_order(
         WHERE user_id = $1
           AND sku_code = $2
           AND channel = $3
+          AND COALESCE(coupon_code, '') = COALESCE($4, '')
           AND status = 'pending'
           AND expires_at > now()
         ORDER BY created_at DESC
@@ -175,6 +199,7 @@ pub async fn create_order(
     .bind(user_id)
     .bind(&sku_code)
     .bind(req.channel.as_str())
+    .bind(coupon_code_norm.as_deref())
     .fetch_optional(&state.db)
     .await?;
     if let Some(row) = existing_same {
@@ -244,10 +269,10 @@ pub async fn create_order(
         r#"
         INSERT INTO billing_orders (
           id, out_trade_no, user_id, sku_code, sku_name, plan_code, duration_days,
-          amount_cents, channel, provider, provider_order_id, remark_code, cashier_url,
-          status, expires_at
+          amount_cents, coupon_code, discount_cents, channel, provider, provider_order_id,
+          remark_code, cashier_url, status, expires_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'dolopay', $10, $11, $12, 'pending', $13)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $14, $15, $9, 'dolopay', $10, $11, $12, 'pending', $13)
         "#,
     )
     .bind(order_id)
@@ -263,8 +288,26 @@ pub async fn create_order(
     .bind(&created.remark_code)
     .bind(&created.cashier_url)
     .bind(expires_at)
+    .bind(coupon_code_norm.as_deref())
+    .bind(discount_cents)
     .execute(&state.db)
     .await?;
+
+    if let Some(cid) = applied_coupon_id {
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO billing_coupon_redemptions (coupon_id, user_id, order_id, discount_cents)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (order_id) DO NOTHING
+            "#,
+        )
+        .bind(cid)
+        .bind(user_id)
+        .bind(order_id)
+        .bind(discount_cents)
+        .execute(&state.db)
+        .await;
+    }
 
     Ok(BillingOrderDto {
         order_id,
@@ -673,6 +716,25 @@ pub async fn settle_dolopay_webhook(
             }))
             .execute(&mut *tx)
             .await?;
+
+            // Increment real SKU stock_sold & coupon used_count upon confirmed payment.
+            let _ = sqlx::query(
+                "UPDATE billing_skus SET stock_sold = stock_sold + 1, updated_at = now() WHERE code = $1",
+            )
+            .bind(&sku_code)
+            .execute(&mut *tx)
+            .await;
+
+            let _ = sqlx::query(
+                r#"
+                UPDATE billing_coupons
+                SET used_count = used_count + 1, updated_at = now()
+                WHERE id IN (SELECT coupon_id FROM billing_coupon_redemptions WHERE order_id = $1)
+                "#,
+            )
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await;
 
             granted_entitlement = true;
         } else {
@@ -1354,4 +1416,378 @@ mod tests {
         assert!(validate_return_url("http://localhost:5173/billing", false).is_err());
         assert!(validate_return_url("http://localhost:5173/billing", true).is_ok());
     }
+}
+
+// ---- P1 Config Center: Public Catalog Plans, Coupon Engine & Admin Plan/Coupon Management ----
+
+pub async fn list_public_catalog_plans(pool: &PgPool) -> Result<Vec<CatalogPlanDto>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT code, name, features
+        FROM plans
+        WHERE active = true
+        ORDER BY CASE code WHEN 'free' THEN 10 WHEN 'member' THEN 20 WHEN 'member_yearly' THEN 30 ELSE 90 END, code ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let code: String = row.get("code");
+        let name: String = row.get("name");
+        let features_val: serde_json::Value = row.get("features");
+        let features: PlanFeatures = serde_json::from_value(features_val).unwrap_or_default();
+        out.push(CatalogPlanDto {
+            code,
+            name,
+            features: PlanFeaturesDto::from(&features),
+        });
+    }
+    Ok(out)
+}
+
+struct EvaluatedCoupon {
+    coupon_id: Uuid,
+    code: String,
+    description: String,
+    discount_cents: i32,
+    final_cents: i32,
+}
+
+async fn evaluate_coupon(
+    pool: &PgPool,
+    user_id: Uuid,
+    sku_code: &str,
+    base_price_cents: i32,
+    raw_code: &str,
+) -> Result<EvaluatedCoupon, ApiError> {
+    let code = raw_code.trim().to_ascii_uppercase();
+    if code.len() < 3 || code.len() > 32 {
+        return Err(ApiError::bad_request("invalid_coupon", "优惠码格式无效"));
+    }
+
+    let row = sqlx::query(
+        r#"
+        SELECT id, code, description, discount_type, discount_value, min_amount_cents,
+               sku_codes, max_uses, used_count, per_user_limit, starts_at, ends_at, active
+        FROM billing_coupons
+        WHERE code = $1
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| ApiError::bad_request("coupon_not_found", "优惠码不存在或已失效"))?;
+
+    let active: bool = row.get("active");
+    if !active {
+        return Err(ApiError::bad_request("coupon_inactive", "该优惠码已停用"));
+    }
+    let now = Utc::now();
+    let starts_at: Option<DateTime<Utc>> = row.get("starts_at");
+    if let Some(s) = starts_at {
+        if s > now {
+            return Err(ApiError::bad_request("coupon_not_started", "该优惠活动尚未开始"));
+        }
+    }
+    let ends_at: Option<DateTime<Utc>> = row.get("ends_at");
+    if let Some(e) = ends_at {
+        if e <= now {
+            return Err(ApiError::bad_request("coupon_expired", "该优惠码已过期"));
+        }
+    }
+
+    let max_uses: Option<i32> = row.get("max_uses");
+    let used_count: i32 = row.get("used_count");
+    if let Some(limit) = max_uses {
+        if used_count >= limit {
+            return Err(ApiError::conflict("coupon_exhausted", "该优惠码已被领完"));
+        }
+    }
+
+    let min_amount_cents: i32 = row.get("min_amount_cents");
+    if base_price_cents < min_amount_cents {
+        return Err(ApiError::bad_request(
+            "coupon_min_amount",
+            format!("该优惠码需满 ¥{} 方可使用", cents_to_yuan(min_amount_cents)),
+        ));
+    }
+
+    let sku_codes_val: serde_json::Value = row.get("sku_codes");
+    if let Some(arr) = sku_codes_val.as_array() {
+        if !arr.is_empty() && !arr.iter().any(|v| v.as_str() == Some(sku_code)) {
+            return Err(ApiError::bad_request("coupon_sku_mismatch", "该优惠码不适用于当前所选套餐"));
+        }
+    }
+
+    let coupon_id: Uuid = row.get("id");
+    let per_user_limit: i32 = row.get("per_user_limit");
+    let user_paid_uses: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM billing_coupon_redemptions r
+        JOIN billing_orders o ON o.id = r.order_id
+        WHERE r.coupon_id = $1 AND r.user_id = $2 AND o.status = 'paid'
+        "#,
+    )
+    .bind(coupon_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    if user_paid_uses >= i64::from(per_user_limit) {
+        return Err(ApiError::conflict("coupon_user_limit", "您已达到该优惠码的使用次数上限"));
+    }
+
+    let discount_type: String = row.get("discount_type");
+    let discount_value: i32 = row.get("discount_value");
+    let raw_discount = match discount_type.as_str() {
+        "fixed_cents" => discount_value,
+        "percent_off" => ((i64::from(base_price_cents) * i64::from(discount_value.clamp(1, 99))) / 100) as i32,
+        _ => 0,
+    };
+    let discount_cents = raw_discount.clamp(0, (base_price_cents - 1).max(0));
+    let final_cents = (base_price_cents - discount_cents).max(1);
+
+    Ok(EvaluatedCoupon {
+        coupon_id,
+        code,
+        description: row.get("description"),
+        discount_cents,
+        final_cents,
+    })
+}
+
+pub async fn preview_coupon(
+    pool: &PgPool,
+    user_id: Uuid,
+    sku_code: &str,
+    coupon_code: &str,
+) -> Result<CouponPreviewResponse, ApiError> {
+    let base_price_cents: i32 = sqlx::query_scalar(
+        "SELECT price_cents FROM billing_skus WHERE code = $1 AND active = true",
+    )
+    .bind(sku_code.trim())
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| ApiError::bad_request("invalid_sku", "所选会员套餐不存在或已下架"))?;
+
+    let eval = evaluate_coupon(pool, user_id, sku_code.trim(), base_price_cents, coupon_code).await?;
+    Ok(CouponPreviewResponse {
+        coupon_code: eval.code,
+        original_cents: base_price_cents,
+        discount_cents: eval.discount_cents,
+        final_cents: eval.final_cents,
+        final_yuan: cents_to_yuan(eval.final_cents),
+        description: eval.description,
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPlanDto {
+    pub code: String,
+    pub name: String,
+    pub active: bool,
+    pub features: PlanFeatures,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePlanInput {
+    pub name: Option<String>,
+    pub active: Option<bool>,
+    pub features: Option<PlanFeatures>,
+}
+
+pub async fn admin_list_plans(pool: &PgPool) -> Result<Vec<AdminPlanDto>, ApiError> {
+    let rows = sqlx::query("SELECT code, name, active, features FROM plans ORDER BY code ASC")
+        .fetch_all(pool)
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let features_val: serde_json::Value = row.get("features");
+        let features: PlanFeatures = serde_json::from_value(features_val).unwrap_or_default();
+        out.push(AdminPlanDto {
+            code: row.get("code"),
+            name: row.get("name"),
+            active: row.get("active"),
+            features,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn admin_update_plan(
+    pool: &PgPool,
+    code: &str,
+    input: UpdatePlanInput,
+) -> Result<(AdminPlanDto, AdminPlanDto), ApiError> {
+    let row = sqlx::query("SELECT code, name, active, features FROM plans WHERE code = $1")
+        .bind(code.trim())
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("plan_not_found", "套餐档位不存在"))?;
+
+    let before = AdminPlanDto {
+        code: row.get("code"),
+        name: row.get("name"),
+        active: row.get("active"),
+        features: serde_json::from_value(row.get("features")).unwrap_or_default(),
+    };
+    let next_name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| before.name.clone());
+    let next_active = input.active.unwrap_or(before.active);
+    let next_features = input.features.unwrap_or_else(|| before.features.clone());
+    let features_json = serde_json::to_value(&next_features)
+        .map_err(|e| ApiError::internal(format!("serialize plan features failed: {e}")))?;
+
+    sqlx::query("UPDATE plans SET name = $2, active = $3, features = $4 WHERE code = $1")
+        .bind(&before.code)
+        .bind(&next_name)
+        .bind(next_active)
+        .bind(features_json)
+        .execute(pool)
+        .await?;
+
+    let after = AdminPlanDto {
+        code: before.code.clone(),
+        name: next_name,
+        active: next_active,
+        features: next_features,
+    };
+    Ok((before, after))
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBillingCouponDto {
+    pub id: Uuid,
+    pub code: String,
+    pub description: String,
+    pub discount_type: String,
+    pub discount_value: i32,
+    pub min_amount_cents: i32,
+    pub sku_codes: serde_json::Value,
+    pub max_uses: Option<i32>,
+    pub used_count: i32,
+    pub per_user_limit: i32,
+    pub campaign_tag: String,
+    pub active: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCouponInput {
+    pub code: String,
+    #[serde(default)]
+    pub description: String,
+    pub discount_type: String,
+    pub discount_value: i32,
+    #[serde(default)]
+    pub min_amount_cents: i32,
+    #[serde(default)]
+    pub sku_codes: Vec<String>,
+    pub max_uses: Option<i32>,
+    pub per_user_limit: Option<i32>,
+    pub starts_at_ms: Option<i64>,
+    pub ends_at_ms: Option<i64>,
+    #[serde(default)]
+    pub campaign_tag: String,
+}
+
+pub async fn admin_list_coupons(pool: &PgPool) -> Result<Vec<AdminBillingCouponDto>, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, code, description, discount_type, discount_value, min_amount_cents,
+               sku_codes, max_uses, used_count, per_user_limit, campaign_tag, active
+        FROM billing_coupons
+        ORDER BY created_at DESC
+        LIMIT 200
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| AdminBillingCouponDto {
+            id: row.get("id"),
+            code: row.get("code"),
+            description: row.get("description"),
+            discount_type: row.get("discount_type"),
+            discount_value: row.get("discount_value"),
+            min_amount_cents: row.get("min_amount_cents"),
+            sku_codes: row.get("sku_codes"),
+            max_uses: row.get("max_uses"),
+            used_count: row.get("used_count"),
+            per_user_limit: row.get("per_user_limit"),
+            campaign_tag: row.get("campaign_tag"),
+            active: row.get("active"),
+        })
+        .collect())
+}
+
+pub async fn admin_create_coupon(
+    pool: &PgPool,
+    input: CreateCouponInput,
+) -> Result<AdminBillingCouponDto, ApiError> {
+    let code = input.code.trim().to_ascii_uppercase();
+    if code.len() < 3 || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(ApiError::bad_request("invalid_coupon_code", "优惠码仅支持 3–32 位字母、数字、下划线或短横线"));
+    }
+    if input.discount_type != "fixed_cents" && input.discount_type != "percent_off" {
+        return Err(ApiError::bad_request("invalid_discount_type", "discountType 须为 fixed_cents 或 percent_off"));
+    }
+    if input.discount_value <= 0 || (input.discount_type == "percent_off" && input.discount_value >= 100) {
+        return Err(ApiError::bad_request("invalid_discount_value", "折扣数值超出合理范围"));
+    }
+    let starts_at = input.starts_at_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
+    let ends_at = input.ends_at_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
+    let per_user_limit = input.per_user_limit.unwrap_or(1).max(1);
+    let sku_codes_json = serde_json::to_value(&input.sku_codes).unwrap_or_else(|_| json!([]));
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO billing_coupons (
+          code, description, discount_type, discount_value, min_amount_cents,
+          sku_codes, max_uses, per_user_limit, starts_at, ends_at, campaign_tag
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        RETURNING id
+        "#,
+    )
+    .bind(&code)
+    .bind(input.description.trim())
+    .bind(&input.discount_type)
+    .bind(input.discount_value)
+    .bind(input.min_amount_cents.max(0))
+    .bind(&sku_codes_json)
+    .bind(input.max_uses)
+    .bind(per_user_limit)
+    .bind(starts_at)
+    .bind(ends_at)
+    .bind(input.campaign_tag.trim())
+    .fetch_one(pool)
+    .await?;
+
+    Ok(AdminBillingCouponDto {
+        id,
+        code,
+        description: input.description.trim().to_string(),
+        discount_type: input.discount_type,
+        discount_value: input.discount_value,
+        min_amount_cents: input.min_amount_cents.max(0),
+        sku_codes: sku_codes_json,
+        max_uses: input.max_uses,
+        used_count: 0,
+        per_user_limit,
+        campaign_tag: input.campaign_tag.trim().to_string(),
+        active: true,
+    })
 }
