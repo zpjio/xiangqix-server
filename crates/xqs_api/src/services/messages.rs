@@ -146,6 +146,72 @@ pub async fn notify_membership_activated(
     .await;
 }
 
+/// Sends a calm, zero-pressure welcome message when a new user receives their welcome Pro trial.
+pub async fn notify_welcome_trial(
+    pool: &PgPool,
+    user_id: Uuid,
+    ends_at: DateTime<Utc>,
+    days: u32,
+) {
+    let utc8_date = (ends_at + Duration::hours(8)).format("%Y-%m-%d");
+    let title = format!("欢迎加入象棋X · 已为您准备 {days} 天 Pro 体验");
+    let body = format!(
+        "本地棋盘、引擎分析与棋谱库永久免费使用。为了方便您体验多端云同步、AI 教练深度讲棋与专业谱库，已为您静默开启 {days} 天 Pro 体验（至 {utc8_date}）。到期后将自动恢复免费账号，绝不自动扣费，祝您弈棋愉快。"
+    );
+
+    let Ok(mut conn) = pool.acquire().await else {
+        return;
+    };
+    let dedupe = format!("welcome_trial:{user_id}");
+    let _ = insert_direct_message_tx(
+        &mut conn,
+        DirectMessageInsert {
+            user_id,
+            category: MessageCategory::System,
+            title: &title,
+            body: &body,
+            platforms: &["desktop", "h5", "weapp"],
+            action_type: MessageActionType::None,
+            action_label: None,
+            action_target: None,
+            dedupe_key: Some(&dedupe),
+        },
+    )
+    .await;
+}
+
+/// Sends a transparent inbox notification when a refunded order revokes its granted entitlement.
+pub async fn notify_membership_refunded(
+    pool: &PgPool,
+    user_id: Uuid,
+    out_trade_no: &str,
+    dedupe_key: Option<&str>,
+) {
+    let title = "订单已退款，对应会员权益已回收";
+    let body = format!(
+        "您的订单（{out_trade_no}）已完成退款处理，该笔订单对应的会员权益已同步回收。如您仍有其他有效会员权益将不受影响，本地棋谱与引擎功能均可继续免费使用。"
+    );
+
+    let Ok(mut conn) = pool.acquire().await else {
+        return;
+    };
+    let _ = insert_direct_message_tx(
+        &mut conn,
+        DirectMessageInsert {
+            user_id,
+            category: MessageCategory::Membership,
+            title,
+            body: &body,
+            platforms: &["desktop", "h5", "weapp"],
+            action_type: MessageActionType::OpenSync,
+            action_label: Some("查看当前权益"),
+            action_target: None,
+            dedupe_key,
+        },
+    )
+    .await;
+}
+
 /// Lazily checks if a paid non-lifetime user is within 7 days / 3 days of expiration
 /// and inserts an idempotent reminder once per expiry cycle.
 pub async fn ensure_expiry_reminders(
