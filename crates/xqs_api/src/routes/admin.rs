@@ -3497,3 +3497,85 @@ pub async fn admin_patch_campaign(
     .await;
     Ok(StatusCode::NO_CONTENT)
 }
+
+// =========================================================================
+// P2: KOL/Streamer CPS Affiliates & AI Credits Admin Endpoints
+// =========================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAffiliateCommissionsQuery {
+    #[serde(default)]
+    pub partner_code: Option<String>,
+}
+
+pub async fn admin_list_affiliates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let items = crate::services::billing::admin_list_affiliates(&state.db).await?;
+    Ok(Json(json!({ "affiliates": items })))
+}
+
+pub async fn admin_upsert_affiliate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::services::billing::AdminUpsertAffiliateInput>,
+) -> Result<Json<crate::services::billing::AdminAffiliatePartnerDto>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let saved = crate::services::billing::admin_upsert_affiliate(&state.db, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "affiliates.upserted",
+        &ip,
+        json!({
+            "code": saved.code,
+            "commissionBps": saved.commission_bps,
+            "enabled": saved.enabled,
+        }),
+    )
+    .await;
+    Ok(Json(saved))
+}
+
+pub async fn admin_list_affiliate_commissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminAffiliateCommissionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let items = crate::services::billing::admin_list_affiliate_commissions(
+        &state.db,
+        query.partner_code.as_deref(),
+    )
+    .await?;
+    Ok(Json(json!({ "commissions": items })))
+}
+
+pub async fn admin_adjust_user_credits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<crate::services::billing::AdminAdjustCreditsInput>,
+) -> Result<Json<crate::services::billing::AdminAdjustCreditsResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let reason_copy = req.reason.clone();
+    let res = crate::services::billing::admin_adjust_user_credits(&state.db, user_id, req).await?;
+    write_audit_log(
+        &state.db,
+        Some(user_id),
+        "admin",
+        "credits.adjusted",
+        &ip,
+        json!({
+            "delta": res.delta,
+            "balanceAfter": res.balance_after,
+            "reason": reason_copy,
+        }),
+    )
+    .await;
+    Ok(Json(res))
+}

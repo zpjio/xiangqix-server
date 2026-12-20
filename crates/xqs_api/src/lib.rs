@@ -193,6 +193,9 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/me/entitlements",
             get(routes::account::get_entitlements),
         )
+        .route("/v1/me/referral", get(routes::account::get_referral))
+        .route("/v1/me/referral/bind", post(routes::account::bind_referral))
+        .route("/v1/me/credits", get(routes::account::get_credits))
         .route("/v1/redeem", post(routes::account::redeem_code))
         .route("/v1/billing/skus", get(routes::billing::list_skus))
         .route("/v1/billing/catalog", get(routes::billing::list_skus))
@@ -323,6 +326,19 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/admin/billing/coupons",
             get(routes::admin::admin_list_billing_coupons)
                 .post(routes::admin::admin_create_billing_coupon),
+        )
+        .route(
+            "/v1/admin/affiliates",
+            get(routes::admin::admin_list_affiliates)
+                .post(routes::admin::admin_upsert_affiliate),
+        )
+        .route(
+            "/v1/admin/affiliates/commissions",
+            get(routes::admin::admin_list_affiliate_commissions),
+        )
+        .route(
+            "/v1/admin/users/{id}/credits",
+            post(routes::admin::admin_adjust_user_credits),
         )
         .route(
             "/v1/admin/messages",
