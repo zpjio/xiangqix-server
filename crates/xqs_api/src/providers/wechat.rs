@@ -8,6 +8,13 @@ use serde_json::json;
 use crate::ephemeral::EphemeralStore;
 use crate::error::ApiError;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WechatSubscribeSendOutcome {
+    Sent,
+    RefusedOrExpired,
+    SkippedDevMode,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WechatSession {
     pub appid: String,
@@ -340,6 +347,119 @@ impl WechatClient {
 
         Ok(format!("data:image/png;base64,{}", STANDARD.encode(&bytes)))
     }
+    pub async fn send_subscribe_message(
+        &self,
+        openid: &str,
+        template_id: &str,
+        page: Option<&str>,
+        data: serde_json::Value,
+        store: &dyn EphemeralStore,
+    ) -> Result<WechatSubscribeSendOutcome, ApiError> {
+        let openid = openid.trim();
+        let template_id = template_id.trim();
+        if openid.is_empty() || template_id.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_subscribe_payload",
+                "openid and template_id must not be empty",
+            ));
+        }
+
+        let (Some(appid), Some(secret)) = (self.appid.as_deref(), self.secret.as_deref()) else {
+            if self.allow_dev_auth {
+                return Ok(WechatSubscribeSendOutcome::SkippedDevMode);
+            }
+            return Err(ApiError::service_unavailable(
+                "wechat_not_configured",
+                "WX_APPID / WX_SECRET are not configured",
+            ));
+        };
+
+        let token = self.get_stable_token(appid, secret, store, false).await?;
+        match self
+            .post_subscribe_message(&token, openid, template_id, page, &data)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(RetryOrError::ExpiredToken) => {
+                let fresh = self.get_stable_token(appid, secret, store, true).await?;
+                self.post_subscribe_message(&fresh, openid, template_id, page, &data)
+                    .await
+                    .map_err(|e| match e {
+                        RetryOrError::ExpiredToken => ApiError::service_unavailable(
+                            "wechat_upstream_error",
+                            "WeChat access_token remained invalid after refresh",
+                        ),
+                        RetryOrError::Fatal(api_err) => api_err,
+                    })
+            }
+            Err(RetryOrError::Fatal(api_err)) => Err(api_err),
+        }
+    }
+
+    async fn post_subscribe_message(
+        &self,
+        access_token: &str,
+        openid: &str,
+        template_id: &str,
+        page: Option<&str>,
+        data: &serde_json::Value,
+    ) -> Result<WechatSubscribeSendOutcome, RetryOrError> {
+        let miniprogram_state = match self.env_version.as_str() {
+            "release" => "formal",
+            "develop" => "developer",
+            _ => "trial",
+        };
+        let mut body = json!({
+            "touser": openid,
+            "template_id": template_id,
+            "miniprogram_state": miniprogram_state,
+            "lang": "zh_CN",
+            "data": data,
+        });
+        if let Some(p) = page.map(str::trim).filter(|s| !s.is_empty()) {
+            body["page"] = json!(p);
+        }
+
+        let resp = self
+            .http
+            .post("https://api.weixin.qq.com/cgi-bin/message/subscribe/send")
+            .query(&[("access_token", access_token)])
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                RetryOrError::Fatal(ApiError::service_unavailable(
+                    "wechat_upstream_error",
+                    format!("subscribe/send failed: {e}"),
+                ))
+            })?;
+
+        let bytes = resp.bytes().await.map_err(|e| {
+            RetryOrError::Fatal(ApiError::service_unavailable(
+                "wechat_upstream_error",
+                format!("read subscribe/send body failed: {e}"),
+            ))
+        })?;
+        let parsed: WxApiErrorResp = serde_json::from_slice(&bytes).map_err(|e| {
+            RetryOrError::Fatal(ApiError::service_unavailable(
+                "wechat_upstream_error",
+                format!("parse subscribe/send JSON failed: {e}"),
+            ))
+        })?;
+
+        match parsed.errcode.unwrap_or(0) {
+            0 => Ok(WechatSubscribeSendOutcome::Sent),
+            43101 => Ok(WechatSubscribeSendOutcome::RefusedOrExpired),
+            40001 | 40014 | 42001 => Err(RetryOrError::ExpiredToken),
+            code => {
+                let msg = parsed.errmsg.unwrap_or_else(|| "unknown error".to_string());
+                Err(RetryOrError::Fatal(ApiError::service_unavailable(
+                    "wechat_subscribe_failed",
+                    format!("WeChat subscribe/send error ({code}): {msg}"),
+                )))
+            }
+        }
+    }
 }
 
 enum RetryOrError {
@@ -372,5 +492,21 @@ mod tests {
             .await
             .unwrap();
         assert!(data_url.starts_with("data:image/svg+xml;base64,"));
+
+        let outcome = client
+            .send_subscribe_message(
+                "tester1",
+                "tmpl_daily_001",
+                Some("pages/index/index"),
+                json!({ "thing1": { "value": "今日象棋残局已更新" } }),
+                &store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, WechatSubscribeSendOutcome::SkippedDevMode);
+        assert!(client
+            .send_subscribe_message("", "tmpl_daily_001", None, json!({}), &store)
+            .await
+            .is_err());
     }
 }

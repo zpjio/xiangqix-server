@@ -230,6 +230,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/messages/read", post(routes::messages::mark_read))
         .route(
+            "/v1/messages/subscribe",
+            post(routes::messages::report_weapp_subscribe),
+        )
+        .route(
+            "/v1/messages/handoff",
+            post(routes::messages::create_desktop_handoff),
+        )
+        .route(
             "/v1/messages/{source}/{id}",
             delete(routes::messages::delete_message),
         )

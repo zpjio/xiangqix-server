@@ -3,7 +3,12 @@
 //! - Segmented broadcast campaigns (`inbox_campaigns`) with per-user read/delete tracking
 //! - Platform filtering (`desktop` | `h5` | `weapp`) to keep WeChat Mini Program strictly compliant.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
@@ -16,7 +21,11 @@ use xq_sync_proto::{
 };
 use xqs_domain::EffectiveEntitlement;
 
+use utoipa::ToSchema;
+
+use crate::ephemeral::EphemeralStore;
 use crate::error::ApiError;
+use crate::providers::wechat::{WechatClient, WechatSubscribeSendOutcome};
 use crate::services::entitlements::load_effective_entitlement_pool;
 
 pub fn normalize_client_platform(raw: Option<&str>) -> &'static str {
@@ -1058,4 +1067,299 @@ mod tests {
         assert_eq!(res, vec!["desktop".to_string(), "h5".to_string()]);
         assert!(sanitize_platforms(&["weapp_unknown".to_string()]).is_err());
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WeappSubscriptionItem {
+    pub template_id: String,
+    pub scene: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportWeappSubscriptionsRequest {
+    pub platform: Option<String>,
+    pub subscriptions: Vec<WeappSubscriptionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportWeappSubscriptionsResponse {
+    pub ok: bool,
+    pub recorded: usize,
+}
+
+fn is_valid_weapp_subscribe_scene(scene: &str) -> bool {
+    matches!(scene, "daily_train" | "challenge" | "account")
+}
+
+/// Records accepted WeChat Mini Program one-time subscribe message grants for a user.
+pub async fn record_weapp_subscriptions(
+    pool: &PgPool,
+    user_id: Uuid,
+    req: ReportWeappSubscriptionsRequest,
+) -> Result<usize, ApiError> {
+    if req.subscriptions.is_empty() {
+        return Ok(0);
+    }
+    if req.subscriptions.len() > 10 {
+        return Err(ApiError::bad_request(
+            "too_many_subscriptions",
+            "单次上报订阅模板数不能超过 10 个",
+        ));
+    }
+
+    let mut recorded = 0usize;
+    for item in req.subscriptions {
+        let scene = item.scene.trim();
+        let template_id = item.template_id.trim();
+        if !is_valid_weapp_subscribe_scene(scene) {
+            return Err(ApiError::bad_request(
+                "invalid_subscribe_scene",
+                "不支持的订阅场景",
+            ));
+        }
+        if template_id.is_empty() || template_id.len() > 128 {
+            return Err(ApiError::bad_request(
+                "invalid_template_id",
+                "订阅模板 ID 无效",
+            ));
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO weapp_message_subscriptions (
+                user_id, scene, template_id, remaining_quota, last_subscribed_at, updated_at
+            )
+            VALUES ($1, $2, $3, 1, now(), now())
+            ON CONFLICT (user_id, scene, template_id) DO UPDATE SET
+                remaining_quota = LEAST(weapp_message_subscriptions.remaining_quota + 1, 50),
+                last_subscribed_at = now(),
+                updated_at = now()
+            "#,
+        )
+        .bind(user_id)
+        .bind(scene)
+        .bind(template_id)
+        .execute(pool)
+        .await?;
+        recorded += 1;
+    }
+
+    Ok(recorded)
+}
+
+/// Consumes one available WeChat Mini Program subscribe quota for `(user_id, scene)` and sends
+/// a service notification via `cgi-bin/message/subscribe/send`. Returns `Ok(true)` if delivered.
+#[allow(dead_code)]
+pub async fn send_weapp_subscribe_for_user(
+    pool: &PgPool,
+    wechat: &WechatClient,
+    ephemeral: &dyn EphemeralStore,
+    user_id: Uuid,
+    scene: &str,
+    page: Option<&str>,
+    data: serde_json::Value,
+) -> Result<bool, ApiError> {
+    if !is_valid_weapp_subscribe_scene(scene) {
+        return Ok(false);
+    }
+
+    let identity_uid: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT provider_uid
+        FROM identities
+        WHERE user_id = $1 AND provider = 'wechat_weapp'
+        ORDER BY last_used_at DESC NULLS LAST, created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(provider_uid) = identity_uid else {
+        return Ok(false);
+    };
+    let openid = provider_uid
+        .split_once(':')
+        .map(|(_, o)| o)
+        .unwrap_or(&provider_uid);
+    if openid.is_empty() {
+        return Ok(false);
+    }
+
+    let sub_row: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT template_id
+        FROM weapp_message_subscriptions
+        WHERE user_id = $1 AND scene = $2 AND remaining_quota > 0
+        ORDER BY updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(scene)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(template_id) = sub_row else {
+        return Ok(false);
+    };
+
+    match wechat
+        .send_subscribe_message(openid, &template_id, page, data, ephemeral)
+        .await?
+    {
+        WechatSubscribeSendOutcome::Sent | WechatSubscribeSendOutcome::SkippedDevMode => {
+            sqlx::query(
+                r#"
+                UPDATE weapp_message_subscriptions
+                SET remaining_quota = GREATEST(remaining_quota - 1, 0),
+                    last_sent_at = now(),
+                    updated_at = now()
+                WHERE user_id = $1 AND scene = $2 AND template_id = $3
+                "#,
+            )
+            .bind(user_id)
+            .bind(scene)
+            .bind(&template_id)
+            .execute(pool)
+            .await?;
+            Ok(true)
+        }
+        WechatSubscribeSendOutcome::RefusedOrExpired => {
+            sqlx::query(
+                r#"
+                UPDATE weapp_message_subscriptions
+                SET remaining_quota = 0,
+                    updated_at = now()
+                WHERE user_id = $1 AND scene = $2 AND template_id = $3
+                "#,
+            )
+            .bind(user_id)
+            .bind(scene)
+            .bind(&template_id)
+            .execute(pool)
+            .await?;
+            Ok(false)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHandoffRequest {
+    pub title: String,
+    pub pgn: String,
+    #[serde(default)]
+    pub current_ply: Option<u32>,
+    #[serde(default)]
+    pub total_moves: Option<u32>,
+    #[serde(default)]
+    pub branch_count: Option<u32>,
+    #[serde(default)]
+    pub annotation_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHandoffResponse {
+    pub ok: bool,
+    pub message_id: Uuid,
+}
+
+const MAX_HANDOFF_PGN_BYTES: usize = 32 * 1024;
+const HANDOFF_TARGET_PREFIX: &str = "xiangqix://handoff/pgn/";
+
+/// Enqueues a desktop-only inbox message carrying the full PGN (preserving branches & comments)
+/// so the user's desktop app can open it directly from the Titlebar inbox bell.
+pub async fn create_desktop_handoff_message(
+    pool: &PgPool,
+    user_id: Uuid,
+    req: DesktopHandoffRequest,
+) -> Result<Uuid, ApiError> {
+    let raw_title = req.title.trim();
+    let title_core: String = if raw_title.is_empty() {
+        "移动端续拆棋局".to_string()
+    } else {
+        raw_title.chars().take(60).collect()
+    };
+    let pgn = req.pgn.trim();
+    if pgn.is_empty() {
+        return Err(ApiError::bad_request("empty_pgn", "棋谱内容不能为空"));
+    }
+    if pgn.len() > MAX_HANDOFF_PGN_BYTES {
+        return Err(ApiError::bad_request(
+            "pgn_too_large",
+            "棋谱内容过大，请通过导出文件方式传输",
+        ));
+    }
+
+    let encoded_pgn = URL_SAFE_NO_PAD.encode(pgn.as_bytes());
+    let action_target = format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}");
+    let title = format!("电脑续拆 · {title_core}");
+
+    let mut summary_parts = Vec::new();
+    if let (Some(ply), Some(total)) = (req.current_ply, req.total_moves) {
+        summary_parts.push(format!("第 {ply}/{total} 手"));
+    } else if let Some(total) = req.total_moves {
+        summary_parts.push(format!("共 {total} 手"));
+    }
+    if let Some(branches) = req.branch_count.filter(|&n| n > 0) {
+        summary_parts.push(format!("{branches} 条分支"));
+    }
+    if let Some(notes) = req.annotation_count.filter(|&n| n > 0) {
+        summary_parts.push(format!("{notes} 条批注"));
+    }
+    let body = if summary_parts.is_empty() {
+        "来自移动端推送的续拆棋局，点击下方按钮即可在桌面端直接载入并继续深度拆棋。".to_string()
+    } else {
+        format!(
+            "来自移动端推送的续拆棋局（{}），点击下方按钮即可在桌面端直接载入并继续深度拆棋。",
+            summary_parts.join(" · ")
+        )
+    };
+
+    // 10-second dedupe bucket to guard against accidental double-taps.
+    let bucket = Utc::now().timestamp() / 10;
+    let mut hasher = DefaultHasher::new();
+    title_core.hash(&mut hasher);
+    pgn.hash(&mut hasher);
+    let dedupe_key = format!("handoff:{bucket}:{:x}", hasher.finish());
+
+    let platforms = vec!["desktop".to_string()];
+    let inserted_id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        INSERT INTO user_messages (
+            user_id, category, title, body, platforms,
+            action_type, action_label, action_target, dedupe_key
+        )
+        VALUES ($1, 'content', $2, $3, $4, 'open_url', '立即打开续拆', $5, $6)
+        ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+        RETURNING id
+        "#,
+    )
+    .bind(user_id)
+    .bind(&title)
+    .bind(&body)
+    .bind(&platforms)
+    .bind(&action_target)
+    .bind(&dedupe_key)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(id) = inserted_id {
+        return Ok(id);
+    }
+
+    let existing_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM user_messages WHERE user_id = $1 AND dedupe_key = $2 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(&dedupe_key)
+    .fetch_one(pool)
+    .await?;
+    Ok(existing_id)
 }
