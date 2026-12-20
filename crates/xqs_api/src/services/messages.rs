@@ -989,7 +989,7 @@ pub async fn run_gentle_expiry_reminders(
         .bind(MessageCategory::System.as_str())
         .bind(title)
         .bind(&body)
-        .bind(&vec![
+        .bind(vec![
             "desktop".to_string(),
             "h5".to_string(),
             "weapp".to_string(),

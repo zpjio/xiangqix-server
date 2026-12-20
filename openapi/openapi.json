@@ -194,6 +194,12 @@
             },
             "type": "array"
           },
+          "plans": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogPlanDto"
+            },
+            "type": "array"
+          },
           "skus": {
             "items": {
               "$ref": "#/components/schemas/SkuDto"
@@ -204,6 +210,49 @@
         "required": [
           "skus",
           "channels"
+        ],
+        "type": "object"
+      },
+      "BindReferralRequest": {
+        "description": "Request body for `POST /v1/me/referral/bind`.",
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "BindReferralResponse": {
+        "description": "Response body for `POST /v1/me/referral/bind`.",
+        "properties": {
+          "bound": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "inviteeDays": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inviterDays": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bound",
+          "inviterDays",
+          "inviteeDays"
         ],
         "type": "object"
       },
@@ -246,11 +295,88 @@
         ],
         "type": "object"
       },
+      "CatalogPlanDto": {
+        "description": "Public plan summary returned inside `BillingSkusResponse` / `GET /v1/billing/catalog`\nso clients render quota copy dynamically without hardcoding numbers.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "features": {
+            "$ref": "#/components/schemas/PlanFeaturesDto"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "features"
+        ],
+        "type": "object"
+      },
+      "CouponPreviewRequest": {
+        "description": "Request body for `POST /v1/billing/coupons/preview`.",
+        "properties": {
+          "couponCode": {
+            "type": "string"
+          },
+          "skuCode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "skuCode",
+          "couponCode"
+        ],
+        "type": "object"
+      },
+      "CouponPreviewResponse": {
+        "description": "Response body for `POST /v1/billing/coupons/preview`.",
+        "properties": {
+          "couponCode": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "discountCents": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "finalCents": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "finalYuan": {
+            "type": "string"
+          },
+          "originalCents": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "couponCode",
+          "originalCents",
+          "discountCents",
+          "finalCents",
+          "finalYuan",
+          "description"
+        ],
+        "type": "object"
+      },
       "CreateOrderRequest": {
         "description": "Request body for `POST /v1/billing/orders`.",
         "properties": {
           "channel": {
             "$ref": "#/components/schemas/BillingChannel"
+          },
+          "couponCode": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "returnUrl": {
             "type": [
@@ -265,6 +391,62 @@
         "required": [
           "skuCode",
           "channel"
+        ],
+        "type": "object"
+      },
+      "CreditLedgerEntryDto": {
+        "description": "Single entry in the AI compute credit ledger (`GET /v1/me/credits`).",
+        "properties": {
+          "balanceAfter": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "delta": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "refId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "delta",
+          "balanceAfter",
+          "reason",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "CreditWalletResponse": {
+        "description": "Response body for `GET /v1/me/credits`.",
+        "properties": {
+          "balance": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/CreditLedgerEntryDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "balance"
         ],
         "type": "object"
       },
@@ -539,6 +721,11 @@
       "EntitlementsResponse": {
         "description": "Effective account plan, features, and live usage.",
         "properties": {
+          "aiCreditsBalance": {
+            "description": "Current AI compute credit balance (soft fallback after daily free/Pro allowance).",
+            "format": "int64",
+            "type": "integer"
+          },
           "expiresAt": {
             "format": "int64",
             "type": [
@@ -554,6 +741,29 @@
           },
           "planName": {
             "type": "string"
+          },
+          "referralCode": {
+            "description": "User's personal referral code (e.g. `REF-8X4K9M2P`), lazily generated on first query.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "referralCount": {
+            "description": "Total successful referrals made by this user.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "referralRewardDays": {
+            "description": "Total Pro bonus days earned from referrals.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "referredByBound": {
+            "description": "Whether this user has already bound an inviter's referral code.",
+            "type": "boolean"
           },
           "usage": {
             "$ref": "#/components/schemas/UsageDto"
@@ -1248,11 +1458,25 @@
       "PlanFeaturesDto": {
         "description": "Plan feature limits returned in `/v1/me/entitlements`.",
         "properties": {
+          "aiCoach": {
+            "description": "Explicitly enables AI Coach narration & local read-only MCP (decoupled from plan_code).",
+            "type": "boolean"
+          },
+          "aiCoachDaily": {
+            "description": "Daily AI Coach quota (0 = unlimited when `ai_coach` is true; >0 = daily allowance, e.g. gentle free experience).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "cloudBookChannel": {
             "type": "string"
           },
           "linkAutoPlay": {
             "description": "Unlocks desktop Link automatic move execution (`auto_play`); yearly & lifetime tiers only.",
+            "type": "boolean"
+          },
+          "liveBroadcast": {
+            "description": "Explicitly enables digital-human live broadcast (decoupled from `link_auto_play`).",
             "type": "boolean"
           },
           "maxDevices": {
@@ -1640,6 +1864,75 @@
         ],
         "type": "object"
       },
+      "ReferralRecordDto": {
+        "description": "Single masked referral record returned by `GET /v1/me/referral`.",
+        "properties": {
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "inviteeNicknameMasked": {
+            "type": "string"
+          },
+          "rewardDays": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "inviteeNicknameMasked",
+          "rewardDays",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "ReferralSummaryResponse": {
+        "description": "Summary of the user's referral program status (`GET /v1/me/referral`).",
+        "properties": {
+          "maxAnnualReferrals": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/ReferralRecordDto"
+            },
+            "type": "array"
+          },
+          "referralCode": {
+            "type": "string"
+          },
+          "referralCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "referralRewardDays": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "referredByBound": {
+            "type": "boolean"
+          },
+          "rewardDaysPerReferral": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "referralCode",
+          "referredByBound",
+          "referralCount",
+          "referralRewardDays",
+          "maxAnnualReferrals",
+          "rewardDaysPerReferral"
+        ],
+        "type": "object"
+      },
       "RefreshRequest": {
         "description": "Refresh token rotation request.",
         "properties": {
@@ -1943,6 +2236,13 @@
       "UpdateProfileRequest": {
         "description": "Profile update request (`PATCH /v1/me`).",
         "properties": {
+          "acquisitionChannel": {
+            "description": "Optional first-touch download/install acquisition channel (recorded once when unset).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "avatarUrl": {
             "type": [
               "string",
@@ -2923,6 +3223,56 @@
         ]
       }
     },
+    "/v1/billing/coupons/preview": {
+      "post": {
+        "operationId": "preview_coupon",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CouponPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CouponPreviewResponse"
+                }
+              }
+            },
+            "description": "Coupon discount preview"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid coupon or SKU"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Billing"
+        ]
+      }
+    },
     "/v1/billing/orders": {
       "get": {
         "operationId": "list_my_orders",
@@ -3340,6 +3690,36 @@
         ]
       }
     },
+    "/v1/me/credits": {
+      "get": {
+        "operationId": "get_credits",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreditWalletResponse"
+                }
+              }
+            },
+            "description": "AI compute credit wallet and ledger"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
     "/v1/me/devices": {
       "get": {
         "operationId": "get_devices",
@@ -3512,6 +3892,86 @@
         },
         "tags": [
           "Entitlements"
+        ]
+      }
+    },
+    "/v1/me/referral": {
+      "get": {
+        "operationId": "get_referral",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReferralSummaryResponse"
+                }
+              }
+            },
+            "description": "User referral summary"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/me/referral/bind": {
+      "post": {
+        "operationId": "bind_referral",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindReferralRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BindReferralResponse"
+                }
+              }
+            },
+            "description": "Referral code bound"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid referral code"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Referral already bound"
+          }
+        },
+        "tags": [
+          "Account"
         ]
       }
     },
