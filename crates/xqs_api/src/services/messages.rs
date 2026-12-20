@@ -147,12 +147,7 @@ pub async fn notify_membership_activated(
 }
 
 /// Sends a calm, zero-pressure welcome message when a new user receives their welcome Pro trial.
-pub async fn notify_welcome_trial(
-    pool: &PgPool,
-    user_id: Uuid,
-    ends_at: DateTime<Utc>,
-    days: u32,
-) {
+pub async fn notify_welcome_trial(pool: &PgPool, user_id: Uuid, ends_at: DateTime<Utc>, days: u32) {
     let utc8_date = (ends_at + Duration::hours(8)).format("%Y-%m-%d");
     let title = format!("欢迎加入象棋X · 已为您准备 {days} 天 Pro 体验");
     let body = format!(

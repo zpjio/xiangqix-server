@@ -329,8 +329,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/admin/affiliates",
-            get(routes::admin::admin_list_affiliates)
-                .post(routes::admin::admin_upsert_affiliate),
+            get(routes::admin::admin_list_affiliates).post(routes::admin::admin_upsert_affiliate),
         )
         .route(
             "/v1/admin/affiliates/commissions",

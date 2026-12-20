@@ -5,9 +5,9 @@ use xq_sync_proto::{
     AuthResponse, BillingChannel, BillingOrderDto, BillingOrderStatus, BillingOrdersListResponse,
     BillingSkusResponse, BindReferralRequest, BindReferralResponse, BookmarkPayloadV1,
     CatalogPlanDto, CouponPreviewRequest, CouponPreviewResponse, CreateOrderRequest,
-    CreditLedgerEntryDto, CreditWalletResponse, DeviceInfo, DevicesResponse,
-    EmailBindRequest, EmailOtpPurpose, EmailSendRequest, EmailVerifyRequest, EntitlementsResponse,
-    EntityType, FolderPayloadV1, GamePayloadV1, HealthResponse, InboxListResponse, InboxMessageDto,
+    CreditLedgerEntryDto, CreditWalletResponse, DeviceInfo, DevicesResponse, EmailBindRequest,
+    EmailOtpPurpose, EmailSendRequest, EmailVerifyRequest, EntitlementsResponse, EntityType,
+    FolderPayloadV1, GamePayloadV1, HealthResponse, InboxListResponse, InboxMessageDto,
     KvPayloadV1, LogoutRequest, MarkMessagesReadRequest, MarkPaidResponse, MessageActionType,
     MessageCategory, MessageRef, MessageSource, MetaFeatureFlags, MetaMinClientVersions,
     MetaResponse, MistakeCardPayloadV1, MistakeReviewState, Mutation, MutationOp, MutationResult,
@@ -15,9 +15,8 @@ use xq_sync_proto::{
     PullMode, PullQuery, PullResponse, PushRequest, PushResponse, QrTicketConfirmRequest,
     QrTicketCreateRequest, QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse,
     QrTicketStatus, RedeemRequest, RedeemResponse, ReferralRecordDto, ReferralSummaryResponse,
-    RefreshRequest, SkuDto, SmsSendRequest,
-    SmsVerifyRequest, StoredState, SyncRecord, TokenPair, UnreadCountResponse,
-    UpdateProfileRequest, UsageDto, UserProfile, WeappLoginRequest,
+    RefreshRequest, SkuDto, SmsSendRequest, SmsVerifyRequest, StoredState, SyncRecord, TokenPair,
+    UnreadCountResponse, UpdateProfileRequest, UsageDto, UserProfile, WeappLoginRequest,
 };
 
 #[derive(OpenApi)]

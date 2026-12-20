@@ -58,7 +58,8 @@ pub async fn preview_coupon(
     auth: AuthUser,
     Json(req): Json<CouponPreviewRequest>,
 ) -> Result<Json<CouponPreviewResponse>, ApiError> {
-    let res = billing_svc::preview_coupon(&state.db, auth.user_id, &req.sku_code, &req.coupon_code).await?;
+    let res = billing_svc::preview_coupon(&state.db, auth.user_id, &req.sku_code, &req.coupon_code)
+        .await?;
     Ok(Json(res))
 }
 

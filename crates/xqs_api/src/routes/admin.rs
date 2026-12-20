@@ -3369,7 +3369,8 @@ pub async fn admin_update_plan(
     Json(req): Json<crate::services::billing::UpdatePlanInput>,
 ) -> Result<Json<Value>, ApiError> {
     let ip = verify_admin_request(&state, &headers).await?;
-    let (before, after) = crate::services::billing::admin_update_plan(&state.db, &code, req).await?;
+    let (before, after) =
+        crate::services::billing::admin_update_plan(&state.db, &code, req).await?;
     write_audit_log(
         &state.db,
         None,

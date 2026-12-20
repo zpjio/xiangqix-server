@@ -173,7 +173,8 @@ pub async fn create_order(
 
     let (applied_coupon_id, discount_cents, amount_cents) = match coupon_code_norm.as_deref() {
         Some(code) => {
-            let eval = evaluate_coupon(&state.db, user_id, &sku_code, base_price_cents, code).await?;
+            let eval =
+                evaluate_coupon(&state.db, user_id, &sku_code, base_price_cents, code).await?;
             (Some(eval.coupon_id), eval.discount_cents, eval.final_cents)
         }
         None => (None, 0, base_price_cents),
@@ -837,13 +838,11 @@ pub async fn settle_dolopay_webhook(
             .await?;
         }
     } else if payload.status.eq_ignore_ascii_case("REFUNDED") && current_status != "refunded" {
-        sqlx::query(
-            "UPDATE billing_orders SET status = 'refunded', updated_at = $2 WHERE id = $1",
-        )
-        .bind(order_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE billing_orders SET status = 'refunded', updated_at = $2 WHERE id = $1")
+            .bind(order_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
 
         if let Some(ent_id) = existing_entitlement_id {
             sqlx::query(
@@ -1578,7 +1577,10 @@ async fn evaluate_coupon(
     let starts_at: Option<DateTime<Utc>> = row.get("starts_at");
     if let Some(s) = starts_at {
         if s > now {
-            return Err(ApiError::bad_request("coupon_not_started", "该优惠活动尚未开始"));
+            return Err(ApiError::bad_request(
+                "coupon_not_started",
+                "该优惠活动尚未开始",
+            ));
         }
     }
     let ends_at: Option<DateTime<Utc>> = row.get("ends_at");
@@ -1607,7 +1609,10 @@ async fn evaluate_coupon(
     let sku_codes_val: serde_json::Value = row.get("sku_codes");
     if let Some(arr) = sku_codes_val.as_array() {
         if !arr.is_empty() && !arr.iter().any(|v| v.as_str() == Some(sku_code)) {
-            return Err(ApiError::bad_request("coupon_sku_mismatch", "该优惠码不适用于当前所选套餐"));
+            return Err(ApiError::bad_request(
+                "coupon_sku_mismatch",
+                "该优惠码不适用于当前所选套餐",
+            ));
         }
     }
 
@@ -1626,14 +1631,19 @@ async fn evaluate_coupon(
     .fetch_one(pool)
     .await?;
     if user_paid_uses >= i64::from(per_user_limit) {
-        return Err(ApiError::conflict("coupon_user_limit", "您已达到该优惠码的使用次数上限"));
+        return Err(ApiError::conflict(
+            "coupon_user_limit",
+            "您已达到该优惠码的使用次数上限",
+        ));
     }
 
     let discount_type: String = row.get("discount_type");
     let discount_value: i32 = row.get("discount_value");
     let raw_discount = match discount_type.as_str() {
         "fixed_cents" => discount_value,
-        "percent_off" => ((i64::from(base_price_cents) * i64::from(discount_value.clamp(1, 99))) / 100) as i32,
+        "percent_off" => {
+            ((i64::from(base_price_cents) * i64::from(discount_value.clamp(1, 99))) / 100) as i32
+        }
         _ => 0,
     };
     let discount_cents = raw_discount.clamp(0, (base_price_cents - 1).max(0));
@@ -1662,7 +1672,14 @@ pub async fn preview_coupon(
     .await?
     .ok_or_else(|| ApiError::bad_request("invalid_sku", "所选会员套餐不存在或已下架"))?;
 
-    let eval = evaluate_coupon(pool, user_id, sku_code.trim(), base_price_cents, coupon_code).await?;
+    let eval = evaluate_coupon(
+        pool,
+        user_id,
+        sku_code.trim(),
+        base_price_cents,
+        coupon_code,
+    )
+    .await?;
     Ok(CouponPreviewResponse {
         coupon_code: eval.code,
         original_cents: base_price_cents,
@@ -1843,17 +1860,37 @@ pub async fn admin_create_coupon(
     input: CreateCouponInput,
 ) -> Result<AdminBillingCouponDto, ApiError> {
     let code = input.code.trim().to_ascii_uppercase();
-    if code.len() < 3 || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(ApiError::bad_request("invalid_coupon_code", "优惠码仅支持 3–32 位字母、数字、下划线或短横线"));
+    if code.len() < 3
+        || code.len() > 32
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ApiError::bad_request(
+            "invalid_coupon_code",
+            "优惠码仅支持 3–32 位字母、数字、下划线或短横线",
+        ));
     }
     if input.discount_type != "fixed_cents" && input.discount_type != "percent_off" {
-        return Err(ApiError::bad_request("invalid_discount_type", "discountType 须为 fixed_cents 或 percent_off"));
+        return Err(ApiError::bad_request(
+            "invalid_discount_type",
+            "discountType 须为 fixed_cents 或 percent_off",
+        ));
     }
-    if input.discount_value <= 0 || (input.discount_type == "percent_off" && input.discount_value >= 100) {
-        return Err(ApiError::bad_request("invalid_discount_value", "折扣数值超出合理范围"));
+    if input.discount_value <= 0
+        || (input.discount_type == "percent_off" && input.discount_value >= 100)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_discount_value",
+            "折扣数值超出合理范围",
+        ));
     }
-    let starts_at = input.starts_at_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
-    let ends_at = input.ends_at_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
+    let starts_at = input
+        .starts_at_ms
+        .and_then(DateTime::<Utc>::from_timestamp_millis);
+    let ends_at = input
+        .ends_at_ms
+        .and_then(DateTime::<Utc>::from_timestamp_millis);
     let per_user_limit = input.per_user_limit.unwrap_or(1).max(1);
     let sku_codes_json = serde_json::to_value(&input.sku_codes).unwrap_or_else(|_| json!([]));
 
@@ -2016,14 +2053,23 @@ pub async fn admin_upsert_affiliate(
 ) -> Result<AdminAffiliatePartnerDto, ApiError> {
     let code = input.code.trim().to_ascii_uppercase();
     if code.len() < 2 || code.len() > 48 {
-        return Err(ApiError::bad_request("invalid_affiliate_code", "分销合作方编码长度须在 2-48 字符之间"));
+        return Err(ApiError::bad_request(
+            "invalid_affiliate_code",
+            "分销合作方编码长度须在 2-48 字符之间",
+        ));
     }
     let partner_name = input.partner_name.trim().to_string();
     if partner_name.is_empty() {
-        return Err(ApiError::bad_request("invalid_partner_name", "合作方名称不能为空"));
+        return Err(ApiError::bad_request(
+            "invalid_partner_name",
+            "合作方名称不能为空",
+        ));
     }
     if !(0..=5000).contains(&input.commission_bps) {
-        return Err(ApiError::bad_request("invalid_commission_bps", "佣金比例须在 0 - 5000 bps (0%-50%) 之间"));
+        return Err(ApiError::bad_request(
+            "invalid_commission_bps",
+            "佣金比例须在 0 - 5000 bps (0%-50%) 之间",
+        ));
     }
     let coupon_code = input
         .coupon_code
@@ -2128,11 +2174,17 @@ pub async fn admin_adjust_user_credits(
     input: AdminAdjustCreditsInput,
 ) -> Result<AdminAdjustCreditsResponse, ApiError> {
     if input.delta == 0 {
-        return Err(ApiError::bad_request("invalid_credit_delta", "积分变动值不能为 0"));
+        return Err(ApiError::bad_request(
+            "invalid_credit_delta",
+            "积分变动值不能为 0",
+        ));
     }
     let reason = input.reason.trim();
     if reason.is_empty() || reason.len() > 120 {
-        return Err(ApiError::bad_request("invalid_credit_reason", "积分变动原因长度须在 1-120 字符之间"));
+        return Err(ApiError::bad_request(
+            "invalid_credit_reason",
+            "积分变动原因长度须在 1-120 字符之间",
+        ));
     }
     let ref_id = input
         .ref_id
@@ -2167,13 +2219,12 @@ pub async fn admin_adjust_user_credits(
         }
     }
 
-    let current_bal: i64 = sqlx::query_scalar(
-        "SELECT balance FROM user_credit_wallets WHERE user_id = $1 FOR UPDATE",
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(0);
+    let current_bal: i64 =
+        sqlx::query_scalar("SELECT balance FROM user_credit_wallets WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0);
 
     let next_bal = current_bal + input.delta;
     if next_bal < 0 {

@@ -720,11 +720,12 @@ pub async fn weapp_login(
         req.nickname.as_deref(),
     )
     .await?;
-    let trial_ends_at = if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
-        grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
-    } else {
-        None
-    };
+    let trial_ends_at =
+        if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
+            grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
+        } else {
+            None
+        };
 
     let auth = issue_session(
         &mut tx,
@@ -1026,7 +1027,9 @@ pub async fn confirm_qr_ticket(
                 None,
             )
             .await?;
-            let trial_ends_at = if is_new_user {
+            let trial_ends_at = if is_new_user
+                && !device_already_claimed_trial_tx(&mut tx, &ticket.device_id).await?
+            {
                 grant_welcome_trial_tx(&mut tx, uid, state.config.welcome_trial_days).await?
             } else {
                 None
@@ -1233,16 +1236,30 @@ pub async fn email_send(
     }
 
     let email = normalize_email(raw_email)?;
-    if let Some((_, domain)) = email.split_once('@') {
+    // Stored OTP and account identity stay on the full address, not the alias bucket.
+    let email_hash = sha256_hex(&email);
+    if let Some((local, domain)) = email.split_once('@') {
         if is_disposable_email_domain(domain) {
             return Err(ApiError::bad_request(
                 "disposable_email_not_allowed",
                 "暂不支持临时/一次性邮箱，请使用常用邮箱",
             ));
         }
+        if purpose == EmailOtpPurpose::Login && local.contains('+') {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM identities WHERE provider = 'email' AND provider_uid = $1)",
+            )
+            .bind(&email_hash)
+            .fetch_one(&state.db)
+            .await?;
+            if !exists {
+                return Err(ApiError::bad_request(
+                    "email_alias_not_allowed",
+                    "新注册账号不支持包含 + 号的邮箱别名",
+                ));
+            }
+        }
     }
-    // Stored OTP and account identity stay on the full address, not the alias bucket.
-    let email_hash = sha256_hex(&email);
     let rate_bucket = email_rate_bucket(&email);
 
     let cd_key = format!("rl:email:cd:{rate_bucket}");
@@ -1440,39 +1457,44 @@ pub async fn email_verify(
     let device_id = sanitize_device_id(&req.device_id)?;
     verify_email_otp(state, &email, &req.code, EmailOtpPurpose::Login, client_ip).await?;
 
+    let reg_ip_key = format!("rl:reg:ip:{}", sha256_hex(client_ip));
+    let reg_dev_key = format!("rl:reg:dev:{}", sha256_hex(&device_id));
     let mut tx = state.db.begin().await?;
     let (user_id, is_new_user) = find_or_create_email_user(&mut tx, &email).await?;
     if is_new_user {
-        let reg_ip_key = format!("rl:reg:ip:{}", sha256_hex(client_ip));
-        let reg_ip_cnt = state
+        let ip_cnt = state
             .ephemeral
-            .incr_with_ttl(&reg_ip_key, REG_RL_TTL_SEC)
+            .get(&reg_ip_key)
             .await
-            .map_err(ApiError::internal)?;
-        if reg_ip_cnt > REG_IP_DAILY_CAP {
+            .map_err(ApiError::internal)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if ip_cnt >= REG_IP_DAILY_CAP {
             return Err(ApiError::too_many_requests(
                 "reg_ip_rate_limited",
                 "当前网络今日注册账号过多，请 24 小时后再试",
             ));
         }
-        let reg_dev_key = format!("rl:reg:dev:{}", sha256_hex(&device_id));
-        let reg_dev_cnt = state
+        let dev_cnt = state
             .ephemeral
-            .incr_with_ttl(&reg_dev_key, REG_RL_TTL_SEC)
+            .get(&reg_dev_key)
             .await
-            .map_err(ApiError::internal)?;
-        if reg_dev_cnt > REG_DEVICE_DAILY_CAP {
+            .map_err(ApiError::internal)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if dev_cnt >= REG_DEVICE_DAILY_CAP {
             return Err(ApiError::too_many_requests(
                 "reg_device_rate_limited",
                 "当前设备今日注册账号过多，请 24 小时后再试",
             ));
         }
     }
-    let trial_ends_at = if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
-        grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
-    } else {
-        None
-    };
+    let trial_ends_at =
+        if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
+            grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
+        } else {
+            None
+        };
     let auth = issue_session(
         &mut tx,
         state.ephemeral.as_ref(),
@@ -1487,6 +1509,16 @@ pub async fn email_verify(
     )
     .await?;
     tx.commit().await?;
+    if is_new_user {
+        let _ = state
+            .ephemeral
+            .incr_with_ttl(&reg_ip_key, REG_RL_TTL_SEC)
+            .await;
+        let _ = state
+            .ephemeral
+            .incr_with_ttl(&reg_dev_key, REG_RL_TTL_SEC)
+            .await;
+    }
     if let Some(ends_at) = trial_ends_at {
         crate::services::messages::notify_welcome_trial(
             &state.db,
