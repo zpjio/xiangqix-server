@@ -43,6 +43,7 @@ use providers::dolopay::DoloPayClient;
 use providers::email::EmailSender;
 use providers::oss::OssClient;
 use providers::vision::VisionClient;
+use providers::vision_local::LocalVisionEngine;
 use providers::wechat::WechatClient;
 pub use state::AppState;
 
@@ -100,8 +101,19 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         config.vision_model.clone(),
         config.vision_timeout_sec,
     );
-    if vision.is_configured() && config.features.vision_enabled {
-        tracing::info!(model = %vision.model(), "AI 拍照识谱已启用");
+    let local_vision = LocalVisionEngine::from_paths(
+        config.vision_model_dir.as_deref(),
+        config.vision_local_loc_model.as_deref(),
+        config.vision_local_grid_model.as_deref(),
+        config.vision_local_concurrency,
+    );
+    if (vision.is_configured() || local_vision.is_ready()) && config.features.vision_enabled {
+        tracing::info!(
+            local_onnx = local_vision.is_ready(),
+            cloud_vlm = vision.is_configured(),
+            model = %vision.model(),
+            "AI 拍照识谱已启用"
+        );
     }
     let (qr_notify, _) = broadcast::channel(256);
 
@@ -147,6 +159,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         email: Arc::new(email),
         dolopay: Arc::new(dolopay),
         vision: Arc::new(vision),
+        local_vision: Arc::new(local_vision),
         oss,
         oss_dist,
         qr_notify,
@@ -349,6 +362,21 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::download_channel::get_download_channel)
                 .put(routes::download_channel::update_download_channel),
         )
+        .route("/v1/admin/ai/config", get(routes::ai_admin::get_ai_config))
+        .route(
+            "/v1/admin/ai/providers/{id}",
+            axum::routing::put(routes::ai_admin::upsert_ai_provider)
+                .delete(routes::ai_admin::delete_ai_provider),
+        )
+        .route(
+            "/v1/admin/ai/providers/{id}/test",
+            post(routes::ai_admin::test_ai_provider),
+        )
+        .route(
+            "/v1/admin/ai/routes/{task_key}",
+            axum::routing::put(routes::ai_admin::update_ai_route),
+        )
+        .route("/v1/admin/ai/usage", get(routes::ai_admin::get_ai_usage))
         .route(
             "/v1/admin/billing/orders",
             get(routes::admin::admin_list_billing_orders),

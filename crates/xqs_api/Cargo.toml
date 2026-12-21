@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "gen-openapi"
 path = "src/bin/gen_openapi.rs"
 
+[features]
+default = []
+local-vision = ["dep:xq_link_vision", "dep:xq_rules"]
+
 [dependencies]
 async-trait = "0.1"
 axum = "0.8"
@@ -42,6 +46,8 @@ uuid = { version = "1", features = ["serde", "v4"] }
 bytes = "1"
 futures-util = "0.3"
 xq_sync_proto = { path = "../../../xiangqix/crates/xq_sync_proto", features = ["openapi"] }
+xq_link_vision = { path = "../../../xiangqix/crates/xq_link_vision", features = ["ai"], optional = true }
+xq_rules = { path = "../../../xiangqix/crates/xq_rules", optional = true }
 xqs_domain = { path = "../xqs_domain" }
 
 [dev-dependencies]

@@ -90,6 +90,10 @@ pub struct Config {
     pub vision_api_key: Option<String>,
     pub vision_model: String,
     pub vision_timeout_sec: u64,
+    pub vision_model_dir: Option<String>,
+    pub vision_local_loc_model: Option<String>,
+    pub vision_local_grid_model: Option<String>,
+    pub vision_local_concurrency: usize,
 }
 
 impl Default for Config {
@@ -147,6 +151,11 @@ impl Default for Config {
             vision_api_key: None,
             vision_model: crate::providers::vision::DEFAULT_VISION_MODEL.to_string(),
             vision_timeout_sec: crate::providers::vision::DEFAULT_VISION_TIMEOUT_SEC,
+            vision_model_dir: None,
+            vision_local_loc_model: None,
+            vision_local_grid_model: None,
+            vision_local_concurrency:
+                crate::providers::vision_local::DEFAULT_LOCAL_VISION_CONCURRENCY,
         }
     }
 }
@@ -262,7 +271,15 @@ impl Config {
         if let Some(v) = env_u64("XQS_VISION_TIMEOUT_SEC") {
             cfg.vision_timeout_sec = v.clamp(5, 45);
         }
-        let vision_configured = cfg.vision_api_key.is_some();
+        cfg.vision_model_dir = env_non_empty("XQS_VISION_MODEL_DIR");
+        cfg.vision_local_loc_model = env_non_empty("XQS_VISION_LOCAL_LOC_MODEL");
+        cfg.vision_local_grid_model = env_non_empty("XQS_VISION_LOCAL_GRID_MODEL");
+        if let Some(c) = env_u64("XQS_VISION_LOCAL_CONCURRENCY") {
+            cfg.vision_local_concurrency = usize::try_from(c.clamp(1, 8)).unwrap_or(2);
+        }
+        let vision_configured = cfg.vision_api_key.is_some()
+            || cfg.vision_model_dir.is_some()
+            || (cfg.vision_local_loc_model.is_some() && cfg.vision_local_grid_model.is_some());
 
         cfg.features = MetaFeatureFlags {
             sync_enabled: env_bool("XQS_FLAG_SYNC_ENABLED", true),

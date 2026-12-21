@@ -1,4 +1,8 @@
-//! AI board-to-FEN vision recognition endpoint.
+//! AI board-to-FEN vision recognition endpoint:
+//! Stage 1: Zero-cost local ONNX (`xq_link_vision`) fast path when compiled & loaded.
+//! Stage 2: Dynamic DB-configured (or env fallback) Cloud VLM via AI Gateway with budget guard & token ledger.
+
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -9,11 +13,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::extractors::AuthUser;
 use crate::providers::vision::VisionError;
+use crate::services::ai_gateway::{
+    compute_cost_fen, is_within_daily_budget, record_ai_usage, resolve_task_route, AiUsageRecord,
+};
 use crate::services::entitlements::load_effective_entitlement_pool;
 use crate::state::AppState;
 
 const MAX_IMAGE_DATA_URL_BYTES: usize = 5_500_000;
 const VISION_DAILY_COUNTER_TTL_SEC: u64 = 48 * 3600;
+const VISION_TASK_KEY: &str = "vision_fallback";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +46,8 @@ pub struct VisionBoardToFenResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -59,6 +69,7 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
             was_flipped: None,
             title: None,
             summary: None,
+            engine: None,
             message: Some(msg.clone()),
             detail: Some(msg),
             vision_used_today: None,
@@ -89,7 +100,11 @@ pub async fn board_to_fen(
     auth: AuthUser,
     Json(req): Json<VisionBoardToFenRequest>,
 ) -> Response {
-    if !state.config.features.vision_enabled || !state.vision.is_configured() {
+    let route = resolve_task_route(&state, VISION_TASK_KEY).await;
+    let has_local = state.local_vision.is_ready();
+    let has_cloud = route.primary.is_some() || route.fallback.is_some();
+
+    if !route.enabled || (!has_local && !has_cloud) {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "vision_unavailable",
@@ -140,61 +155,248 @@ pub async fn board_to_fen(
         );
     }
 
-    match state.vision.recognize_board_to_fen(image_data_url).await {
-        Ok(rec) => {
-            let next_used = match state
-                .ephemeral
-                .incr_with_ttl(&vision_key, VISION_DAILY_COUNTER_TTL_SEC)
-                .await
-            {
-                Ok(v) => u32::try_from(v.max(0)).unwrap_or(used_today.saturating_add(1)),
-                Err(e) => {
-                    tracing::warn!(error = %e, key = %vision_key, "failed to increment vision daily quota");
-                    used_today.saturating_add(1)
-                }
-            };
+    // 1. Zero-cost local ONNX fast path
+    if has_local {
+        if let Some(local) = state
+            .local_vision
+            .try_recognize(image_data_url, route.local_onnx_min_confidence)
+            .await
+        {
+            record_ai_usage(
+                &state.db,
+                AiUsageRecord {
+                    user_id: Some(auth.user_id),
+                    task_key: VISION_TASK_KEY,
+                    engine_used: "local_onnx",
+                    provider_id: "local_onnx",
+                    model_name: "xq_link_vision_v2",
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cost_fen: 0.0,
+                    latency_ms: local.latency_ms,
+                    cache_hit: false,
+                    status: "ok",
+                    error_code: None,
+                },
+            )
+            .await;
 
-            (
+            let next_used = increment_vision_quota(&state, &vision_key, used_today).await;
+            return (
                 StatusCode::OK,
                 Json(VisionBoardToFenResponse {
                     ok: true,
                     code: None,
-                    fen: Some(rec.fen),
-                    active_turn: Some(rec.active_turn.to_string()),
-                    was_flipped: Some(rec.was_flipped),
-                    title: Some(rec.title),
-                    summary: Some(rec.summary),
+                    fen: Some(local.fen),
+                    active_turn: Some(local.active_turn.to_string()),
+                    was_flipped: Some(local.was_flipped),
+                    title: Some("本地极速识谱".to_string()),
+                    summary: Some(format!(
+                        "识别 {} 枚棋子（置信度 {}%）",
+                        local.piece_count, local.confidence_pct
+                    )),
+                    engine: Some("local_onnx".to_string()),
                     message: None,
                     detail: None,
                     vision_used_today: Some(next_used),
                     vision_daily_limit: Some(daily_limit),
                 }),
             )
-                .into_response()
+                .into_response();
         }
-        Err(VisionError::NotConfigured) => error_response(
+    }
+
+    // 2. Cloud VLM fallback path (with daily site budget cap)
+    let targets: Vec<_> = [route.primary.clone(), route.fallback.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if targets.is_empty() {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "board_not_detected",
+            "未能清晰识别棋盘，请尽量正对棋盘、裁剪多余背景后重试",
+        );
+    }
+
+    if !is_within_daily_budget(&state.db, VISION_TASK_KEY, route.daily_budget_fen).await {
+        record_ai_usage(
+            &state.db,
+            AiUsageRecord {
+                user_id: Some(auth.user_id),
+                task_key: VISION_TASK_KEY,
+                engine_used: "cloud_vlm",
+                provider_id: "",
+                model_name: "",
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_fen: 0.0,
+                latency_ms: 0,
+                cache_hit: false,
+                status: "budget_blocked",
+                error_code: Some("daily_budget_exceeded"),
+            },
+        )
+        .await;
+        return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            "vision_unavailable",
-            "拍照识谱服务暂未配置，请稍后再试",
-        ),
-        Err(VisionError::NotXiangqiBoard(msg)) => {
+            "vision_budget_exceeded",
+            "今日云端识谱服务繁忙，请明日再试或使用手动摆局",
+        );
+    }
+
+    let mut last_err: Option<VisionError> = None;
+    for target in &targets {
+        let started = Instant::now();
+        let res = state
+            .vision
+            .recognize_board_to_fen_with_target(
+                image_data_url,
+                &target.base_url,
+                &target.api_key,
+                &target.model_name,
+                Some(target.timeout_sec),
+            )
+            .await;
+        let latency_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+
+        match res {
+            Ok(rec) => {
+                let cost_fen = compute_cost_fen(
+                    rec.prompt_tokens,
+                    rec.completion_tokens,
+                    route.input_price_per_1m_fen,
+                    route.output_price_per_1m_fen,
+                );
+                record_ai_usage(
+                    &state.db,
+                    AiUsageRecord {
+                        user_id: Some(auth.user_id),
+                        task_key: VISION_TASK_KEY,
+                        engine_used: "cloud_vlm",
+                        provider_id: &target.provider_id,
+                        model_name: &target.model_name,
+                        prompt_tokens: rec.prompt_tokens,
+                        completion_tokens: rec.completion_tokens,
+                        total_tokens: rec.total_tokens,
+                        cost_fen,
+                        latency_ms,
+                        cache_hit: false,
+                        status: "ok",
+                        error_code: None,
+                    },
+                )
+                .await;
+
+                let next_used = increment_vision_quota(&state, &vision_key, used_today).await;
+                return (
+                    StatusCode::OK,
+                    Json(VisionBoardToFenResponse {
+                        ok: true,
+                        code: None,
+                        fen: Some(rec.fen),
+                        active_turn: Some(rec.active_turn.to_string()),
+                        was_flipped: Some(rec.was_flipped),
+                        title: Some(rec.title),
+                        summary: Some(rec.summary),
+                        engine: Some("cloud_vlm".to_string()),
+                        message: None,
+                        detail: None,
+                        vision_used_today: Some(next_used),
+                        vision_daily_limit: Some(daily_limit),
+                    }),
+                )
+                    .into_response();
+            }
+            Err(err @ (VisionError::NotXiangqiBoard(_) | VisionError::InvalidFen(_))) => {
+                let code = match &err {
+                    VisionError::NotXiangqiBoard(_) => "board_not_detected",
+                    _ => "invalid_fen",
+                };
+                record_ai_usage(
+                    &state.db,
+                    AiUsageRecord {
+                        user_id: Some(auth.user_id),
+                        task_key: VISION_TASK_KEY,
+                        engine_used: "cloud_vlm",
+                        provider_id: &target.provider_id,
+                        model_name: &target.model_name,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        cost_fen: 0.0,
+                        latency_ms,
+                        cache_hit: false,
+                        status: code,
+                        error_code: Some(code),
+                    },
+                )
+                .await;
+                last_err = Some(err);
+                break;
+            }
+            Err(err) => {
+                let code = match &err {
+                    VisionError::UpstreamTimeout => "vision_timeout",
+                    _ => "vision_upstream_error",
+                };
+                record_ai_usage(
+                    &state.db,
+                    AiUsageRecord {
+                        user_id: Some(auth.user_id),
+                        task_key: VISION_TASK_KEY,
+                        engine_used: "cloud_vlm",
+                        provider_id: &target.provider_id,
+                        model_name: &target.model_name,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        cost_fen: 0.0,
+                        latency_ms,
+                        cache_hit: false,
+                        status: "error",
+                        error_code: Some(code),
+                    },
+                )
+                .await;
+                last_err = Some(err);
+                // Try fallback target if available
+            }
+        }
+    }
+
+    match last_err {
+        Some(VisionError::NotXiangqiBoard(msg)) => {
             error_response(StatusCode::UNPROCESSABLE_ENTITY, "board_not_detected", msg)
         }
-        Err(VisionError::InvalidFen(msg)) => {
+        Some(VisionError::InvalidFen(msg)) => {
             error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fen", msg)
         }
-        Err(VisionError::UpstreamTimeout) => error_response(
+        Some(VisionError::UpstreamTimeout) => error_response(
             StatusCode::GATEWAY_TIMEOUT,
             "vision_timeout",
             "识谱模型响应超时，请稍后重试或裁剪棋盘区域后上传",
         ),
-        Err(VisionError::UpstreamFailed(detail)) => {
-            tracing::warn!(user_id = %auth.user_id, error = %detail, "vision recognition upstream failed");
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                "vision_upstream_error",
-                "识谱服务暂时繁忙，请稍后重试",
-            )
+        _ => error_response(
+            StatusCode::BAD_GATEWAY,
+            "vision_upstream_error",
+            "识谱服务暂时繁忙，请稍后重试",
+        ),
+    }
+}
+
+async fn increment_vision_quota(state: &AppState, vision_key: &str, used_today: u32) -> u32 {
+    match state
+        .ephemeral
+        .incr_with_ttl(vision_key, VISION_DAILY_COUNTER_TTL_SEC)
+        .await
+    {
+        Ok(v) => u32::try_from(v.max(0)).unwrap_or(used_today.saturating_add(1)),
+        Err(e) => {
+            tracing::warn!(error = %e, key = %vision_key, "failed to increment vision daily quota");
+            used_today.saturating_add(1)
         }
     }
 }

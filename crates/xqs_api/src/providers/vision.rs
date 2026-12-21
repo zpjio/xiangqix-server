@@ -22,6 +22,9 @@ pub struct VisionRecognition {
     pub was_flipped: bool,
     pub title: String,
     pub summary: String,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
 }
 
 #[derive(Debug)]
@@ -43,6 +46,18 @@ pub struct VisionClient {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: u32,
+    #[serde(default)]
+    completion_tokens: u32,
+    #[serde(default)]
+    total_tokens: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,8 +141,35 @@ impl VisionClient {
         let Some(api_key) = self.api_key.as_deref() else {
             return Err(VisionError::NotConfigured);
         };
+        self.recognize_board_to_fen_with_target(
+            image_data_url,
+            &self.api_base,
+            api_key,
+            &self.model,
+            None,
+        )
+        .await
+    }
 
-        let url = format!("{}/chat/completions", self.api_base);
+    pub async fn recognize_board_to_fen_with_target(
+        &self,
+        image_data_url: &str,
+        api_base: &str,
+        api_key: &str,
+        model: &str,
+        timeout_sec: Option<u64>,
+    ) -> Result<VisionRecognition, VisionError> {
+        let clean_key = api_key.trim();
+        if clean_key.is_empty() {
+            return Err(VisionError::NotConfigured);
+        }
+        let clean_base = api_base.trim().trim_end_matches('/');
+        let clean_model = if model.trim().is_empty() {
+            DEFAULT_VISION_MODEL
+        } else {
+            model.trim()
+        };
+        let url = format!("{clean_base}/chat/completions");
         let system_prompt = "你是专业的中国象棋视觉排局识别器。请严格输出合法 JSON 对象，不要包含额外解释文本。严禁臆造不存在的棋子，逐行逐列核对每行相加严格等于 9 列，共 10 行。";
         let user_prompt = [
             "请精确识别这张中国象棋棋盘图像，并严格输出如下 JSON 字段：",
@@ -142,7 +184,7 @@ impl VisionClient {
         .join("\n");
 
         let body = json!({
-            "model": self.model,
+            "model": clean_model,
             "temperature": 0.0,
             "max_tokens": 512,
             "response_format": { "type": "json_object" },
@@ -167,20 +209,17 @@ impl VisionClient {
             ]
         });
 
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    VisionError::UpstreamTimeout
-                } else {
-                    VisionError::UpstreamFailed(format!("vision request error: {e}"))
-                }
-            })?;
+        let mut req_builder = self.http.post(&url).bearer_auth(clean_key).json(&body);
+        if let Some(secs) = timeout_sec {
+            req_builder = req_builder.timeout(Duration::from_secs(secs.clamp(5, 45)));
+        }
+        let resp = req_builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                VisionError::UpstreamTimeout
+            } else {
+                VisionError::UpstreamFailed(format!("vision request error: {e}"))
+            }
+        })?;
 
         let status = resp.status();
         let raw_text = resp.text().await.unwrap_or_default();
@@ -188,7 +227,7 @@ impl VisionClient {
             let snippet: String = raw_text.chars().take(180).collect();
             tracing::warn!(
                 status = %status,
-                model = %self.model,
+                model = %clean_model,
                 body = %snippet,
                 "vision upstream returned non-2xx"
             );
@@ -248,12 +287,21 @@ impl VisionClient {
             }
         };
 
+        let usage = parsed_resp.usage.unwrap_or_default();
+        let total_tokens = if usage.total_tokens > 0 {
+            usage.total_tokens
+        } else {
+            usage.prompt_tokens.saturating_add(usage.completion_tokens)
+        };
         Ok(VisionRecognition {
             fen: full_fen,
             active_turn,
             was_flipped: payload.was_flipped,
             title,
             summary,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens,
         })
     }
 }

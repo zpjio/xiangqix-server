@@ -13,6 +13,7 @@ use crate::providers::dolopay::DoloPayClient;
 use crate::providers::email::EmailSender;
 use crate::providers::oss::OssClient;
 use crate::providers::vision::VisionClient;
+use crate::providers::vision_local::LocalVisionEngine;
 use crate::providers::wechat::WechatClient;
 use crate::routes::download_channel::DownloadChannel;
 
@@ -26,6 +27,7 @@ pub struct AppState {
     pub email: Arc<EmailSender>,
     pub dolopay: Arc<DoloPayClient>,
     pub vision: Arc<VisionClient>,
+    pub local_vision: Arc<LocalVisionEngine>,
     pub oss: Option<Arc<OssClient>>,
     /// 分发桶客户端（`xqnn/` 前缀权重等），未配置时回落到主桶。
     pub oss_dist: Option<Arc<OssClient>>,
