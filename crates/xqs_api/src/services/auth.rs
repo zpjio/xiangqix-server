@@ -553,6 +553,17 @@ async fn load_active_devices_in_tx(
     Ok(devices)
 }
 
+const WEAPP_GENERIC_DEVICE_NAMES: &[&str] = &["微信小程序端", "微信小程序", "微信客户端", "微信"];
+
+/// 微信小程序在切换开发版/体验版/正式版或清理缓存后会丢失本地 Storage 中的随机 `device_id`。
+/// 仅当平台为 `weapp` 且客户端上报了具体机型名（排除泛化兜底名）时，允许按 `(platform='weapp', device_name)`
+/// 兜底合并同一手机的旧会话，避免误踢多台 iOS/Android/H5/桌面端设备。
+fn is_weapp_dedupe_name(platform: Platform, clean_device_name: &str) -> bool {
+    platform == Platform::Weapp
+        && !clean_device_name.is_empty()
+        && !WEAPP_GENERIC_DEVICE_NAMES.contains(&clean_device_name)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn issue_session(
     tx: &mut Transaction<'_, Postgres>,
@@ -579,14 +590,30 @@ async fn issue_session(
         ));
     }
 
-    let existing_for_device: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM sessions WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL AND expires_at > $3 LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(device_id)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let clean_device_name: String = device_name.trim().chars().take(64).collect();
+    let clean_app_version: String = app_version.trim().chars().take(32).collect();
+    let dedupe_weapp_by_name = is_weapp_dedupe_name(platform, &clean_device_name);
+
+    let existing_for_device: Option<Uuid> = if dedupe_weapp_by_name {
+        sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE user_id = $1 AND (device_id = $2 OR (platform = 'weapp' AND device_name = $4)) AND revoked_at IS NULL AND expires_at > $3 LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now)
+        .bind(&clean_device_name)
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL AND expires_at > $3 LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?
+    };
 
     let active_devices = count_active_devices(&mut **tx, user_id, now).await?;
     let ent = load_effective_entitlement(tx, user_id, now).await?;
@@ -631,21 +658,31 @@ async fn issue_session(
         return Err(ApiError::conflict(quota_err.code(), quota_err.to_string()).with_extra(extra));
     }
 
-    sqlx::query(
-        "UPDATE sessions SET revoked_at = $3, revoke_reason = 'relogin' WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
-    )
-    .bind(user_id)
-    .bind(device_id)
-    .bind(now)
-    .execute(&mut **tx)
-    .await?;
+    if dedupe_weapp_by_name {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $3, revoke_reason = 'relogin' WHERE user_id = $1 AND (device_id = $2 OR (platform = 'weapp' AND device_name = $4)) AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now)
+        .bind(&clean_device_name)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $3, revoke_reason = 'relogin' WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     let session_id = Uuid::new_v4();
     let family_id = Uuid::new_v4();
     let (refresh_token, refresh_hash) = generate_refresh_token();
     let refresh_expires_at = now + ChronoDuration::days(config.refresh_ttl_days);
-    let clean_device_name: String = device_name.trim().chars().take(64).collect();
-    let clean_app_version: String = app_version.trim().chars().take(32).collect();
 
     sqlx::query(
         r#"
@@ -2077,7 +2114,7 @@ pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<i64, ApiE
 
 #[cfg(test)]
 mod tests {
-    use super::email_rate_bucket;
+    use super::{email_rate_bucket, is_weapp_dedupe_name, Platform};
     use crate::jwt::sha256_hex;
 
     #[test]
@@ -2125,5 +2162,27 @@ mod tests {
             email_rate_bucket("a.b@example.com"),
             sha256_hex("a.b@example.com")
         );
+    }
+
+    #[test]
+    fn weapp_dedupe_name_only_matches_specific_weapp_models() {
+        assert!(is_weapp_dedupe_name(
+            Platform::Weapp,
+            "iPhone 15 Pro · 微信"
+        ));
+        assert!(is_weapp_dedupe_name(Platform::Weapp, "Pixel 9 · 微信"));
+        assert!(!is_weapp_dedupe_name(Platform::Weapp, ""));
+        assert!(!is_weapp_dedupe_name(Platform::Weapp, "微信小程序端"));
+        assert!(!is_weapp_dedupe_name(Platform::Weapp, "微信小程序"));
+        assert!(!is_weapp_dedupe_name(Platform::Ios, "iPhone · 象棋X App"));
+        assert!(!is_weapp_dedupe_name(
+            Platform::Android,
+            "Android · 象棋X App"
+        ));
+        assert!(!is_weapp_dedupe_name(Platform::H5, "Windows 浏览器端"));
+        assert!(!is_weapp_dedupe_name(
+            Platform::DesktopMac,
+            "桌面端 (zhang)"
+        ));
     }
 }

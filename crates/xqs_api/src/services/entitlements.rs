@@ -91,7 +91,7 @@ where
     E: Executor<'e, Database = Postgres>,
 {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM sessions WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2",
+        "SELECT COUNT(DISTINCT device_id)::bigint FROM sessions WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2",
     )
     .bind(user_id)
     .bind(now)
