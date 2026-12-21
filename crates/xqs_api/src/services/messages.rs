@@ -1698,12 +1698,9 @@ pub async fn create_desktop_handoff_message(
         summary_parts.push(format!("{notes} 条批注"));
     }
     let body = if summary_parts.is_empty() {
-        "来自移动端推送的续拆棋局，点击下方按钮即可在桌面端直接载入并继续深度拆棋。".to_string()
+        "来自移动端推送的续拆棋局。".to_string()
     } else {
-        format!(
-            "来自移动端推送的续拆棋局（{}），点击下方按钮即可在桌面端直接载入并继续深度拆棋。",
-            summary_parts.join(" · ")
-        )
+        format!("移动端推送 · {}", summary_parts.join(" · "))
     };
 
     // 10-second dedupe bucket to guard against accidental double-taps.
