@@ -1070,14 +1070,14 @@ mod tests {
     }
 
     #[test]
-    fn handoff_action_target_appends_positive_ply_only() {
+    fn handoff_action_target_appends_non_negative_ply() {
         assert_eq!(
             build_handoff_action_target("abc", None),
             "xiangqix://handoff/pgn/abc"
         );
         assert_eq!(
             build_handoff_action_target("abc", Some(0)),
-            "xiangqix://handoff/pgn/abc"
+            "xiangqix://handoff/pgn/abc?ply=0"
         );
         assert_eq!(
             build_handoff_action_target("abc", Some(24)),
@@ -1291,7 +1291,7 @@ const MAX_HANDOFF_PGN_BYTES: usize = 32 * 1024;
 const HANDOFF_TARGET_PREFIX: &str = "xiangqix://handoff/pgn/";
 
 fn build_handoff_action_target(encoded_pgn: &str, current_ply: Option<u32>) -> String {
-    match current_ply.filter(|&ply| ply > 0) {
+    match current_ply {
         Some(ply) => format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}?ply={ply}"),
         None => format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}"),
     }
