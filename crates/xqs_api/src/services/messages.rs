@@ -1500,7 +1500,7 @@ pub async fn try_notify_weapp_account_change(
         ephemeral,
         user_id,
         "account",
-        Some("pages/profile/index"),
+        Some("pages/index/index"),
         payload,
     )
     .await
