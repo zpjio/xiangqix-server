@@ -1067,6 +1067,22 @@ mod tests {
         assert_eq!(res, vec!["desktop".to_string(), "h5".to_string()]);
         assert!(sanitize_platforms(&["weapp_unknown".to_string()]).is_err());
     }
+
+    #[test]
+    fn handoff_action_target_appends_positive_ply_only() {
+        assert_eq!(
+            build_handoff_action_target("abc", None),
+            "xiangqix://handoff/pgn/abc"
+        );
+        assert_eq!(
+            build_handoff_action_target("abc", Some(0)),
+            "xiangqix://handoff/pgn/abc"
+        );
+        assert_eq!(
+            build_handoff_action_target("abc", Some(24)),
+            "xiangqix://handoff/pgn/abc?ply=24"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
@@ -1273,6 +1289,45 @@ pub struct DesktopHandoffResponse {
 const MAX_HANDOFF_PGN_BYTES: usize = 32 * 1024;
 const HANDOFF_TARGET_PREFIX: &str = "xiangqix://handoff/pgn/";
 
+fn build_handoff_action_target(encoded_pgn: &str, current_ply: Option<u32>) -> String {
+    match current_ply.filter(|&ply| ply > 0) {
+        Some(ply) => format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}?ply={ply}"),
+        None => format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}"),
+    }
+}
+
+/// Best-effort wrapper to send a WeChat Mini Program `account` service notification
+/// (e.g. after membership activation/renewal) without failing the primary transaction.
+#[allow(dead_code)]
+pub async fn try_notify_weapp_account_change(
+    pool: &PgPool,
+    wechat: &WechatClient,
+    ephemeral: &dyn EphemeralStore,
+    user_id: Uuid,
+    title: &str,
+    detail: &str,
+) {
+    let thing1: String = title.trim().chars().take(20).collect();
+    let thing2: String = detail.trim().chars().take(20).collect();
+    if thing1.is_empty() || thing2.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "thing1": { "value": thing1 },
+        "thing2": { "value": thing2 },
+    });
+    let _ = send_weapp_subscribe_for_user(
+        pool,
+        wechat,
+        ephemeral,
+        user_id,
+        "account",
+        Some("pages/profile/index"),
+        payload,
+    )
+    .await;
+}
+
 /// Enqueues a desktop-only inbox message carrying the full PGN (preserving branches & comments)
 /// so the user's desktop app can open it directly from the Titlebar inbox bell.
 pub async fn create_desktop_handoff_message(
@@ -1298,7 +1353,7 @@ pub async fn create_desktop_handoff_message(
     }
 
     let encoded_pgn = URL_SAFE_NO_PAD.encode(pgn.as_bytes());
-    let action_target = format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}");
+    let action_target = build_handoff_action_target(&encoded_pgn, req.current_ply);
     let title = format!("电脑续拆 · {title_core}");
 
     let mut summary_parts = Vec::new();
@@ -1327,6 +1382,7 @@ pub async fn create_desktop_handoff_message(
     let mut hasher = DefaultHasher::new();
     title_core.hash(&mut hasher);
     pgn.hash(&mut hasher);
+    req.current_ply.hash(&mut hasher);
     let dedupe_key = format!("handoff:{bucket}:{:x}", hasher.finish());
 
     let platforms = vec!["desktop".to_string()];

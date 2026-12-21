@@ -466,6 +466,69 @@
         ],
         "type": "object"
       },
+      "DesktopHandoffRequest": {
+        "properties": {
+          "annotationCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "branchCount": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "currentPly": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pgn": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "totalMoves": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "pgn"
+        ],
+        "type": "object"
+      },
+      "DesktopHandoffResponse": {
+        "properties": {
+          "messageId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "messageId"
+        ],
+        "type": "object"
+      },
       "DeviceEvictLoginRequest": {
         "properties": {
           "appVersion": {
@@ -1949,6 +2012,42 @@
         ],
         "type": "object"
       },
+      "ReportWeappSubscriptionsRequest": {
+        "properties": {
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subscriptions": {
+            "items": {
+              "$ref": "#/components/schemas/WeappSubscriptionItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "subscriptions"
+        ],
+        "type": "object"
+      },
+      "ReportWeappSubscriptionsResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "recorded": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "recorded"
+        ],
+        "type": "object"
+      },
       "SkuDto": {
         "description": "Purchasable membership SKU returned by `GET /v1/billing/skus`.",
         "properties": {
@@ -2363,6 +2462,21 @@
           "deviceId",
           "deviceName",
           "appVersion"
+        ],
+        "type": "object"
+      },
+      "WeappSubscriptionItem": {
+        "properties": {
+          "scene": {
+            "type": "string"
+          },
+          "templateId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "templateId",
+          "scene"
         ],
         "type": "object"
       }
@@ -4005,6 +4119,56 @@
         ]
       }
     },
+    "/v1/messages/handoff": {
+      "post": {
+        "operationId": "create_desktop_handoff",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesktopHandoffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesktopHandoffResponse"
+                }
+              }
+            },
+            "description": "Desktop handoff message queued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid PGN payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Messages"
+        ]
+      }
+    },
     "/v1/messages/read": {
       "post": {
         "operationId": "mark_read",
@@ -4028,6 +4192,56 @@
               }
             },
             "description": "Updated unread count"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Messages"
+        ]
+      }
+    },
+    "/v1/messages/subscribe": {
+      "post": {
+        "operationId": "report_weapp_subscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportWeappSubscriptionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportWeappSubscriptionsResponse"
+                }
+              }
+            },
+            "description": "WeChat Mini Program subscriptions recorded"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid subscription payload"
           },
           "401": {
             "content": {
