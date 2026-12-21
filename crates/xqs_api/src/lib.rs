@@ -181,6 +181,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/meta", get(routes::meta::v1_meta))
         .route("/v1/auth/weapp/login", post(routes::auth::weapp_login))
         .route(
+            "/v1/auth/weapp/silent-login",
+            post(routes::auth::weapp_silent_login),
+        )
+        .route(
             "/v1/auth/device-evict-login",
             post(routes::auth::device_evict_login),
         )

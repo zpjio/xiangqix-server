@@ -255,6 +255,59 @@ async fn grant_welcome_trial_tx(
     Ok(inserted.map(|_| ends_at))
 }
 
+async fn find_existing_weapp_user(
+    tx: &mut Transaction<'_, Postgres>,
+    appid: &str,
+    openid: &str,
+    unionid: Option<&str>,
+) -> Result<Option<Uuid>, ApiError> {
+    let weapp_uid = format!("{appid}:{openid}");
+
+    if let Some(row) = sqlx::query(
+        "SELECT user_id FROM identities WHERE provider = 'wechat_weapp' AND provider_uid = $1 FOR UPDATE",
+    )
+    .bind(&weapp_uid)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let user_id: Uuid = row.get("user_id");
+        sqlx::query(
+            "UPDATE identities SET last_used_at = now() WHERE provider = 'wechat_weapp' AND provider_uid = $1",
+        )
+        .bind(&weapp_uid)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(Some(user_id));
+    }
+
+    if let Some(uid) = unionid {
+        if let Some(row) = sqlx::query(
+            "SELECT user_id FROM identities WHERE provider = 'wechat_union' AND provider_uid = $1 FOR UPDATE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            let user_id: Uuid = row.get("user_id");
+            sqlx::query(
+                r#"
+                INSERT INTO identities (user_id, provider, provider_uid, provider_meta, last_used_at)
+                VALUES ($1, 'wechat_weapp', $2, $3, now())
+                ON CONFLICT (provider, provider_uid) DO UPDATE SET last_used_at = now()
+                "#,
+            )
+            .bind(user_id)
+            .bind(&weapp_uid)
+            .bind(json!({ "appid": appid }))
+            .execute(&mut **tx)
+            .await?;
+            return Ok(Some(user_id));
+        }
+    }
+
+    Ok(None)
+}
+
 async fn find_or_create_weapp_user(
     tx: &mut Transaction<'_, Postgres>,
     appid: &str,
@@ -788,6 +841,50 @@ pub async fn weapp_login(
         )
         .await;
     }
+    Ok(auth)
+}
+
+/// Returning-user silent session recovery for WeChat Mini Program.
+/// Strictly NEVER creates a new user account or identity on miss; returns `404 weapp_account_not_found`.
+pub async fn weapp_silent_login(
+    state: &AppState,
+    req: WeappLoginRequest,
+) -> Result<AuthResponse, ApiError> {
+    if !state.config.features.weapp_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "weapp_login_disabled",
+            "WeChat Mini Program login is currently disabled",
+        ));
+    }
+
+    let device_id = sanitize_device_id(&req.device_id)?;
+    let wx = state.wechat.code2session(&req.code).await?;
+
+    let mut tx = state.db.begin().await?;
+    let Some(user_id) =
+        find_existing_weapp_user(&mut tx, &wx.appid, &wx.openid, wx.unionid.as_deref()).await?
+    else {
+        return Err(ApiError::not_found(
+            "weapp_account_not_found",
+            "No existing account found for this WeChat user",
+        ));
+    };
+
+    let auth = issue_session(
+        &mut tx,
+        state.ephemeral.as_ref(),
+        &state.jwt,
+        &state.config,
+        user_id,
+        &device_id,
+        &req.device_name,
+        Platform::Weapp,
+        &req.app_version,
+        "wechat_weapp",
+    )
+    .await?;
+
+    tx.commit().await?;
     Ok(auth)
 }
 

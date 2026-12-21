@@ -51,6 +51,27 @@ pub async fn weapp_login(
 
 #[utoipa::path(
     post,
+    path = "/v1/auth/weapp/silent-login",
+    tag = "Auth",
+    request_body = WeappLoginRequest,
+    responses(
+        (status = 200, description = "Existing WeChat Mini Program account silently restored", body = AuthResponse),
+        (status = 404, description = "No existing account for this WeChat user", body = ProblemDetails),
+        (status = 401, description = "WeChat rejected code", body = ProblemDetails),
+        (status = 409, description = "Active device limit reached", body = ProblemDetails),
+        (status = 503, description = "Provider unavailable or disabled", body = ProblemDetails)
+    )
+)]
+pub async fn weapp_silent_login(
+    State(state): State<AppState>,
+    Json(req): Json<WeappLoginRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let auth = auth_svc::weapp_silent_login(&state, req).await?;
+    Ok(Json(auth))
+}
+
+#[utoipa::path(
+    post,
     path = "/v1/auth/device-evict-login",
     tag = "Auth",
     request_body = auth_svc::DeviceEvictLoginRequest,

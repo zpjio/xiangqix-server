@@ -31,6 +31,7 @@ use xq_sync_proto::{
         crate::routes::meta::readyz,
         crate::routes::meta::v1_meta,
         crate::routes::auth::weapp_login,
+        crate::routes::auth::weapp_silent_login,
         crate::routes::auth::device_evict_login,
         crate::routes::auth::create_qr_ticket,
         crate::routes::auth::poll_qr_ticket,
