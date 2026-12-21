@@ -2,7 +2,7 @@
 //!
 //! 相比旧版实现：
 //! - 按北京时间（Asia/Shanghai, UTC+8）完整自然日对齐，避免跨午夜桶错位；
-//! - 支持按分类过滤（默认 `installers` 仅统计 `dl/*` 安装包，屏蔽 `version.json` 与权重噪音）；
+//! - 支持按分类过滤（默认 `installers` 仅统计 `dl/*` 真实安装包，排除 `dl/assets/*` 权重包及 `.sig`/`.json` 等元数据噪音）；
 //! - 补充独立 IP 数（UV）、今日/昨日对比、来源/通道分布（`bySource`）与按版本汇总（`byVersion`）。
 
 use axum::extract::{Query, State};
@@ -20,7 +20,7 @@ use crate::state::AppState;
 pub struct AdminDownloadStatsQuery {
     /// 统计窗口天数，1..365，默认 30
     pub days: Option<i64>,
-    /// 统计分类：`installers`（默认，仅 dl/* 安装包）| `weights`（xqnn/* 或 models/*）| `all`
+    /// 统计分类：`installers`（默认，仅 dl/* 真实安装包）| `weights`（xqnn/*、models/*、assets/*、dl/assets/*）| `all`
     pub category: Option<String>,
 }
 
@@ -109,11 +109,7 @@ pub async fn admin_download_stats(
         .with_timezone(&Utc);
     let yesterday_start = today_start - chrono::Duration::days(1);
 
-    let cat_cond = match category {
-        "installers" => "AND file_key LIKE 'dl/%'",
-        "weights" => "AND (file_key LIKE 'xqnn/%' OR file_key LIKE 'models/%')",
-        _ => "",
-    };
+    let cat_cond = category_filter_sql(category);
 
     let summary_sql = format!(
         r#"
@@ -249,7 +245,7 @@ pub async fn admin_download_stats(
         r#"
         SELECT
             CASE
-                WHEN file_key LIKE 'dl/%/%' THEN split_part(file_key, '/', 2)
+                WHEN file_key ~ '^dl/v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/' THEN split_part(file_key, '/', 2)
                 ELSE 'other'
             END AS version,
             count(*) AS cnt,
@@ -290,4 +286,47 @@ pub async fn admin_download_stats(
         by_source,
         by_version,
     }))
+}
+
+/// 按统计分类构造 SQL 过滤条件。
+///
+/// - `installers`：仅统计 `dl/` 下真实安装包（排除 `dl/assets/` 引擎资产包以及 `.sig`/`.json` 等元数据文件）。
+/// - `weights`：统计全部引擎/视觉模型与资产包（`xqnn/`、`models/`、`assets/`、`dl/assets/`），排除 `manifest.json` 轮询。
+/// - `all`：不限分类。
+fn category_filter_sql(category: &str) -> &'static str {
+    match category {
+        "installers" => {
+            r#"AND file_key LIKE 'dl/%' AND file_key NOT LIKE 'dl/assets/%' AND lower(file_key) ~ '\.(dmg|pkg|exe|msi|appimage|deb|rpm|tar\.gz|zip|7z|apk|ipa)$'"#
+        }
+        "weights" => {
+            r#"AND (file_key LIKE 'xqnn/%' OR file_key LIKE 'models/%' OR file_key LIKE 'assets/%' OR file_key LIKE 'dl/assets/%') AND lower(file_key) NOT LIKE '%/manifest.json'"#
+        }
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installers_filter_excludes_dl_assets_and_metadata() {
+        let sql = category_filter_sql("installers");
+        assert!(sql.contains("file_key LIKE 'dl/%'"));
+        assert!(sql.contains("file_key NOT LIKE 'dl/assets/%'"));
+        assert!(sql.contains(r#"\.(dmg|pkg|exe|msi|appimage|deb|rpm|tar\.gz|zip|7z|apk|ipa)$"#));
+    }
+
+    #[test]
+    fn weights_filter_includes_dl_assets_and_excludes_manifest() {
+        let sql = category_filter_sql("weights");
+        assert!(sql.contains("file_key LIKE 'dl/assets/%'"));
+        assert!(sql.contains("file_key LIKE 'assets/%'"));
+        assert!(sql.contains("NOT LIKE '%/manifest.json'"));
+    }
+
+    #[test]
+    fn all_filter_is_empty() {
+        assert_eq!(category_filter_sql("all"), "");
+    }
 }
