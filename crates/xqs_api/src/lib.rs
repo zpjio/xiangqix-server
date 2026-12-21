@@ -248,6 +248,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::messages::get_share_snapshot),
         )
         .route(
+            "/s/{code}",
+            get(routes::messages::render_share_landing_page),
+        )
+        .route(
             "/v1/messages/{source}/{id}",
             delete(routes::messages::delete_message),
         )
