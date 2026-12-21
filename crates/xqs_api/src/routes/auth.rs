@@ -306,11 +306,24 @@ pub async fn refresh(
 )]
 pub async fn logout(
     State(state): State<AppState>,
-    auth: AuthUser,
+    auth: Result<AuthUser, ApiError>,
     Json(req): Json<LogoutRequest>,
 ) -> Result<StatusCode, ApiError> {
-    auth_svc::logout(&state, auth.user_id, auth.session_id, req).await?;
-    Ok(StatusCode::NO_CONTENT)
+    match auth {
+        Ok(user) => {
+            auth_svc::logout(&state, user.user_id, user.session_id, req).await?;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(auth_err) => {
+            // Bearer access_token 缺失或已过期时，允许凭有效的 refresh_token 兜底吊销会话，
+            // 避免客户端因 15 分钟令牌过期导致退出登录后在服务端残留僵尸设备。
+            if auth_svc::logout_with_refresh_token(&state, &req).await? {
+                Ok(StatusCode::NO_CONTENT)
+            } else {
+                Err(auth_err)
+            }
+        }
+    }
 }
 
 /// Optional TCP peer. Missing `ConnectInfo` (oneshot smoke tests) does not reject the request.

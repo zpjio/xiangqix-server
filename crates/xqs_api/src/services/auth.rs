@@ -1832,6 +1832,64 @@ pub async fn logout(
     Ok(())
 }
 
+/// 允许在 `access_token` 已过期或缺失的情况下，仅凭当前活跃会话的 `refresh_token` 完成登出吊销。
+/// 返回 `Ok(true)` 表示命中了活跃会话并已吊销；返回 `Ok(false)` 表示未提供或未命中有效 `refresh_token`。
+pub async fn logout_with_refresh_token(
+    state: &AppState,
+    req: &LogoutRequest,
+) -> Result<bool, ApiError> {
+    let Some(raw_refresh) = req
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+
+    let now = Utc::now();
+    let hash = hash_refresh_token(raw_refresh);
+    let row = sqlx::query(
+        r#"
+        SELECT id, user_id
+        FROM sessions
+        WHERE refresh_token_hash = $1 AND revoked_at IS NULL AND expires_at > $2
+        LIMIT 1
+        "#,
+    )
+    .bind(hash.as_slice())
+    .bind(now)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(false);
+    };
+
+    let session_id: Uuid = row.get("id");
+    let user_id: Uuid = row.get("user_id");
+
+    if req.all_devices {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, revoke_reason = 'logout_all' WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, revoke_reason = 'logout' WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    }
+
+    Ok(true)
+}
+
 pub async fn update_profile(
     pool: &PgPool,
     user_id: Uuid,
