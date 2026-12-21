@@ -327,6 +327,10 @@ pub struct AdminOverviewResponse {
     pub active_members: i64,
     pub active_sessions: i64,
     pub session_breakdown: AdminSessionBreakdown,
+    pub online_users_15m: i64,
+    pub online_sessions_15m: i64,
+    pub online_breakdown_15m: AdminSessionBreakdown,
+    pub active_users_24h: i64,
     pub total_synced_games: i64,
     pub total_synced_records: i64,
     pub total_sync_storage_bytes: i64,
@@ -372,13 +376,6 @@ pub async fn get_overview(
     .fetch_one(&state.db)
     .await?;
 
-    let active_sessions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM sessions WHERE revoked_at IS NULL AND expires_at > $1",
-    )
-    .bind(now)
-    .fetch_one(&state.db)
-    .await?;
-
     let sync_row = sqlx::query(
         r#"
         SELECT
@@ -391,17 +388,28 @@ pub async fn get_overview(
     .fetch_one(&state.db)
     .await?;
 
+    let online_cutoff = now - chrono::Duration::minutes(15);
+    let active_24h_cutoff = now - chrono::Duration::hours(24);
     let session_row = sqlx::query(
         r#"
         SELECT
+            COUNT(*)::bigint AS active_sessions,
             COUNT(*) FILTER (WHERE platform IN ('desktop-mac', 'desktop-win', 'desktop-linux'))::bigint AS desktop,
             COUNT(*) FILTER (WHERE platform = 'weapp')::bigint AS weapp,
-            COUNT(*) FILTER (WHERE platform IN ('h5', 'ios', 'android'))::bigint AS h5
+            COUNT(*) FILTER (WHERE platform IN ('h5', 'ios', 'android'))::bigint AS h5,
+            COUNT(DISTINCT user_id) FILTER (WHERE last_seen_at >= $2)::bigint AS online_users_15m,
+            COUNT(*) FILTER (WHERE last_seen_at >= $2)::bigint AS online_sessions_15m,
+            COUNT(*) FILTER (WHERE last_seen_at >= $2 AND platform IN ('desktop-mac', 'desktop-win', 'desktop-linux'))::bigint AS online_desktop_15m,
+            COUNT(*) FILTER (WHERE last_seen_at >= $2 AND platform = 'weapp')::bigint AS online_weapp_15m,
+            COUNT(*) FILTER (WHERE last_seen_at >= $2 AND platform IN ('h5', 'ios', 'android'))::bigint AS online_h5_15m,
+            COUNT(DISTINCT user_id) FILTER (WHERE last_seen_at >= $3)::bigint AS active_users_24h
         FROM sessions
         WHERE revoked_at IS NULL AND expires_at > $1
         "#,
     )
     .bind(now)
+    .bind(online_cutoff)
+    .bind(active_24h_cutoff)
     .fetch_one(&state.db)
     .await?;
 
@@ -439,12 +447,20 @@ pub async fn get_overview(
         active_users: user_row.get("active_users"),
         banned_users: user_row.get("banned_users"),
         active_members,
-        active_sessions,
+        active_sessions: session_row.get("active_sessions"),
         session_breakdown: AdminSessionBreakdown {
             desktop: session_row.get("desktop"),
             weapp: session_row.get("weapp"),
             h5: session_row.get("h5"),
         },
+        online_users_15m: session_row.get("online_users_15m"),
+        online_sessions_15m: session_row.get("online_sessions_15m"),
+        online_breakdown_15m: AdminSessionBreakdown {
+            desktop: session_row.get("online_desktop_15m"),
+            weapp: session_row.get("online_weapp_15m"),
+            h5: session_row.get("online_h5_15m"),
+        },
+        active_users_24h: session_row.get("active_users_24h"),
         total_synced_games: sync_row.get("games_cnt"),
         total_synced_records: sync_row.get("records_cnt"),
         total_sync_storage_bytes: sync_row.get("total_bytes"),
