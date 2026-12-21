@@ -433,6 +433,14 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::admin::admin_run_expiry_reminders),
         )
         .route(
+            "/v1/admin/messages/run-daily-train-reminders",
+            post(routes::admin::admin_run_daily_train_reminders),
+        )
+        .route(
+            "/v1/admin/messages/weapp-subscriptions/stats",
+            get(routes::admin::admin_weapp_subscription_stats),
+        )
+        .route(
             "/v1/admin/messages/campaigns/{campaign_id}",
             axum::routing::patch(routes::admin::admin_patch_campaign),
         )

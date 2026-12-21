@@ -24,6 +24,7 @@ use xqs_domain::EffectiveEntitlement;
 
 use utoipa::ToSchema;
 
+use crate::config::{WeappSubscribeConfig, WeappSubscribeFieldMap};
 use crate::ephemeral::EphemeralStore;
 use crate::error::ApiError;
 use crate::providers::wechat::{WechatClient, WechatSubscribeSendOutcome};
@@ -904,12 +905,17 @@ pub async fn admin_set_campaign_active(
 pub struct ExpiryReminderRunStats {
     pub scanned_users: u32,
     pub sent_messages: u32,
+    pub weapp_sent: u32,
 }
 
 /// Scans active non-lifetime entitlements expiring within 7 days and sends calm, idempotent
 /// inbox reminders (trial <= 2d, paid <= 7d / <= 3d / <= 1d) with zero pushy popups.
+/// Also delivers a best-effort WeChat Mini Program `account` subscribe message when the user has quota.
 pub async fn run_gentle_expiry_reminders(
     pool: &PgPool,
+    wechat: &WechatClient,
+    ephemeral: &dyn EphemeralStore,
+    sub_cfg: &WeappSubscribeConfig,
 ) -> Result<ExpiryReminderRunStats, ApiError> {
     let now = Utc::now();
     let horizon = now + Duration::days(7);
@@ -938,6 +944,7 @@ pub async fn run_gentle_expiry_reminders(
     .await?;
 
     let mut sent_messages: u32 = 0;
+    let mut weapp_sent: u32 = 0;
     let mut conn = pool.acquire().await?;
 
     for row in &rows {
@@ -1011,12 +1018,28 @@ pub async fn run_gentle_expiry_reminders(
 
         if res.rows_affected() > 0 {
             sent_messages += 1;
+            let wx_detail = format!("将于{utc8_date}到期自动恢复免费版");
+            if try_notify_weapp_account_change(
+                pool,
+                wechat,
+                ephemeral,
+                sub_cfg,
+                user_id,
+                title,
+                &wx_detail,
+                Some(max_end),
+            )
+            .await
+            {
+                weapp_sent += 1;
+            }
         }
     }
 
     Ok(ExpiryReminderRunStats {
         scanned_users: rows.len() as u32,
         sent_messages,
+        weapp_sent,
     })
 }
 
@@ -1083,6 +1106,45 @@ mod tests {
             build_handoff_action_target("abc", Some(24)),
             "xiangqix://handoff/pgn/abc?ply=24"
         );
+    }
+    #[test]
+    fn weapp_subscribe_payload_respects_field_keys_and_limits() {
+        let dt = chrono::DateTime::parse_from_rfc3339("2026-12-21T02:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fields = WeappSubscribeFieldMap {
+            title_key: "phrase1".to_string(),
+            detail_key: "thing2".to_string(),
+            time_key: Some("time3".to_string()),
+        };
+        let payload = build_weapp_subscribe_payload(
+            &fields,
+            "账号权益已更新123",
+            "您的多端云同步与服务状态已生效，感谢支持象棋X长期使用",
+            Some(dt),
+        )
+        .expect("payload should build");
+        assert_eq!(payload["phrase1"]["value"], "账号权益已");
+        assert_eq!(
+            payload["thing2"]["value"].as_str().unwrap().chars().count(),
+            20
+        );
+        assert_eq!(payload["time3"]["value"], "2026-12-21 10:30");
+
+        let date_fields = WeappSubscribeFieldMap {
+            title_key: "thing1".to_string(),
+            detail_key: "thing4".to_string(),
+            time_key: Some("date3".to_string()),
+        };
+        let date_payload = build_weapp_subscribe_payload(
+            &date_fields,
+            "服务即将到期提醒",
+            "到期自动恢复免费版",
+            Some(dt),
+        )
+        .expect("date payload should build");
+        assert_eq!(date_payload["date3"]["value"], "2026-12-21");
+        assert!(date_payload.get("thing2").is_none());
     }
 }
 
@@ -1169,7 +1231,6 @@ pub async fn record_weapp_subscriptions(
 
 /// Consumes one available WeChat Mini Program subscribe quota for `(user_id, scene)` and sends
 /// a service notification via `cgi-bin/message/subscribe/send`. Returns `Ok(true)` if delivered.
-#[allow(dead_code)]
 pub async fn send_weapp_subscribe_for_user(
     pool: &PgPool,
     wechat: &WechatClient,
@@ -1297,27 +1358,110 @@ fn build_handoff_action_target(encoded_pgn: &str, current_ply: Option<u32>) -> S
     }
 }
 
+fn format_weapp_field_value(key: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if key.starts_with("phrase") {
+        let filtered: String = trimmed
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .take(5)
+            .collect();
+        if filtered.is_empty() {
+            "状态更新".to_string()
+        } else {
+            filtered
+        }
+    } else if key.starts_with("character_string") {
+        trimmed
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+            .take(32)
+            .collect()
+    } else if key.starts_with("number") {
+        trimmed
+            .chars()
+            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+            .take(32)
+            .collect()
+    } else if key.starts_with("time") || key.starts_with("date") {
+        trimmed.chars().take(32).collect()
+    } else {
+        trimmed.chars().take(20).collect()
+    }
+}
+
+fn format_weapp_time_value(key: &str, dt: DateTime<Utc>) -> String {
+    let utc8 = dt + Duration::hours(8);
+    if key.starts_with("date") {
+        utc8.format("%Y-%m-%d").to_string()
+    } else {
+        utc8.format("%Y-%m-%d %H:%M").to_string()
+    }
+}
+
+/// Builds a WeChat subscribe message `data` JSON object using configurable template field keys
+/// while respecting WeChat per-type length/character constraints (`thing`, `phrase`, `time`, `date`).
+pub fn build_weapp_subscribe_payload(
+    fields: &WeappSubscribeFieldMap,
+    title: &str,
+    detail: &str,
+    event_time: Option<DateTime<Utc>>,
+) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+
+    let title_key = fields.title_key.trim();
+    if !title_key.is_empty() {
+        let val = format_weapp_field_value(title_key, title);
+        if !val.is_empty() {
+            map.insert(title_key.to_string(), serde_json::json!({ "value": val }));
+        }
+    }
+
+    let detail_key = fields.detail_key.trim();
+    if !detail_key.is_empty() {
+        let val = format_weapp_field_value(detail_key, detail);
+        if !val.is_empty() {
+            map.insert(detail_key.to_string(), serde_json::json!({ "value": val }));
+        }
+    }
+
+    if let Some(time_key_raw) = fields.time_key.as_deref() {
+        let time_key = time_key_raw.trim();
+        if !time_key.is_empty() {
+            let dt = event_time.unwrap_or_else(Utc::now);
+            let val = format_weapp_time_value(time_key, dt);
+            map.insert(time_key.to_string(), serde_json::json!({ "value": val }));
+        }
+    }
+
+    if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map))
+    }
+}
+
 /// Best-effort wrapper to send a WeChat Mini Program `account` service notification
-/// (e.g. after membership activation/renewal) without failing the primary transaction.
-#[allow(dead_code)]
+/// (e.g. after entitlement activation/renewal/refund or expiry reminder) without failing the primary transaction.
+#[allow(clippy::too_many_arguments)]
 pub async fn try_notify_weapp_account_change(
     pool: &PgPool,
     wechat: &WechatClient,
     ephemeral: &dyn EphemeralStore,
+    sub_cfg: &WeappSubscribeConfig,
     user_id: Uuid,
     title: &str,
     detail: &str,
-) {
-    let thing1: String = title.trim().chars().take(20).collect();
-    let thing2: String = detail.trim().chars().take(20).collect();
-    if thing1.is_empty() || thing2.is_empty() {
-        return;
-    }
-    let payload = serde_json::json!({
-        "thing1": { "value": thing1 },
-        "thing2": { "value": thing2 },
-    });
-    let _ = send_weapp_subscribe_for_user(
+    event_time: Option<DateTime<Utc>>,
+) -> bool {
+    let Some(payload) = build_weapp_subscribe_payload(&sub_cfg.account, title, detail, event_time)
+    else {
+        return false;
+    };
+    match send_weapp_subscribe_for_user(
         pool,
         wechat,
         ephemeral,
@@ -1326,7 +1470,158 @@ pub async fn try_notify_weapp_account_change(
         Some("pages/profile/index"),
         payload,
     )
-    .await;
+    .await
+    {
+        Ok(sent) => sent,
+        Err(err) => {
+            tracing::warn!(%user_id, error = ?err, "weapp account subscribe send failed");
+            false
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTrainReminderRunStats {
+    pub scanned_users: u32,
+    pub sent_messages: u32,
+    pub failed: u32,
+}
+
+/// Scans active users who hold `daily_train` WeChat subscribe quota and haven't been reminded
+/// within the last 20 hours, then dispatches one gentle practice reminder per user.
+pub async fn run_daily_train_reminders(
+    pool: &PgPool,
+    wechat: &WechatClient,
+    ephemeral: &dyn EphemeralStore,
+    sub_cfg: &WeappSubscribeConfig,
+    limit: Option<i64>,
+) -> Result<DailyTrainReminderRunStats, ApiError> {
+    let batch_limit = limit.unwrap_or(200).clamp(1, 1000);
+    let user_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT s.user_id
+        FROM weapp_message_subscriptions s
+        JOIN users u ON u.id = s.user_id AND u.status = 'active'
+        WHERE s.scene = 'daily_train'
+          AND s.remaining_quota > 0
+          AND (s.last_sent_at IS NULL OR s.last_sent_at < now() - interval '20 hours')
+        GROUP BY s.user_id
+        ORDER BY MIN(s.last_sent_at) ASC NULLS FIRST
+        LIMIT $1
+        "#,
+    )
+    .bind(batch_limit)
+    .fetch_all(pool)
+    .await?;
+
+    let now = Utc::now();
+    let Some(payload) = build_weapp_subscribe_payload(
+        &sub_cfg.daily_train,
+        "今日残局与错题巩固",
+        "每天练 3 题，棋力稳步提升",
+        Some(now),
+    ) else {
+        return Ok(DailyTrainReminderRunStats {
+            scanned_users: user_ids.len() as u32,
+            sent_messages: 0,
+            failed: 0,
+        });
+    };
+
+    let mut sent_messages: u32 = 0;
+    let mut failed: u32 = 0;
+
+    for user_id in &user_ids {
+        match send_weapp_subscribe_for_user(
+            pool,
+            wechat,
+            ephemeral,
+            *user_id,
+            "daily_train",
+            Some("pages/index/index"),
+            payload.clone(),
+        )
+        .await
+        {
+            Ok(true) => sent_messages += 1,
+            Ok(false) => {}
+            Err(err) => {
+                failed += 1;
+                tracing::warn!(%user_id, error = ?err, "weapp daily_train subscribe send failed");
+            }
+        }
+    }
+
+    Ok(DailyTrainReminderRunStats {
+        scanned_users: user_ids.len() as u32,
+        sent_messages,
+        failed,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeappSubscriptionSceneStat {
+    pub scene: String,
+    pub active_users: i64,
+    pub total_quota: i64,
+    pub sent_last_7d: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeappSubscriptionStatsResponse {
+    pub scenes: Vec<WeappSubscriptionSceneStat>,
+}
+
+pub async fn get_weapp_subscription_stats(
+    pool: &PgPool,
+) -> Result<WeappSubscriptionStatsResponse, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            scene,
+            COUNT(DISTINCT user_id) FILTER (WHERE remaining_quota > 0)::bigint AS active_users,
+            COALESCE(SUM(remaining_quota), 0)::bigint AS total_quota,
+            COUNT(*) FILTER (WHERE last_sent_at >= now() - interval '7 days')::bigint AS sent_last_7d
+        FROM weapp_message_subscriptions
+        GROUP BY scene
+        ORDER BY scene ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut by_scene = std::collections::HashMap::new();
+    for row in rows {
+        let scene: String = row.get("scene");
+        by_scene.insert(
+            scene.clone(),
+            WeappSubscriptionSceneStat {
+                scene,
+                active_users: row.get("active_users"),
+                total_quota: row.get("total_quota"),
+                sent_last_7d: row.get("sent_last_7d"),
+            },
+        );
+    }
+
+    let scenes = ["daily_train", "challenge", "account"]
+        .into_iter()
+        .map(|scene| {
+            by_scene
+                .remove(scene)
+                .unwrap_or_else(|| WeappSubscriptionSceneStat {
+                    scene: scene.to_string(),
+                    active_users: 0,
+                    total_quota: 0,
+                    sent_last_7d: 0,
+                })
+        })
+        .collect();
+
+    Ok(WeappSubscriptionStatsResponse { scenes })
 }
 
 /// Enqueues a desktop-only inbox message carrying the full PGN (preserving branches & comments)

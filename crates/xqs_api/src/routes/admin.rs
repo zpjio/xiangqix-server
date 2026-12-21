@@ -3586,7 +3586,13 @@ pub async fn admin_run_expiry_reminders(
     headers: HeaderMap,
 ) -> Result<Json<crate::services::messages::ExpiryReminderRunStats>, ApiError> {
     let ip = verify_admin_request(&state, &headers).await?;
-    let stats = crate::services::messages::run_gentle_expiry_reminders(&state.db).await?;
+    let stats = crate::services::messages::run_gentle_expiry_reminders(
+        &state.db,
+        &state.wechat,
+        state.ephemeral.as_ref(),
+        &state.config.weapp_subscribe,
+    )
+    .await?;
     write_audit_log(
         &state.db,
         None,
@@ -3596,8 +3602,54 @@ pub async fn admin_run_expiry_reminders(
         json!({
             "scannedUsers": stats.scanned_users,
             "sentMessages": stats.sent_messages,
+            "weappSent": stats.weapp_sent,
         }),
     )
     .await;
+    Ok(Json(stats))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDailyTrainReminderQuery {
+    pub limit: Option<i64>,
+}
+
+pub async fn admin_run_daily_train_reminders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminDailyTrainReminderQuery>,
+) -> Result<Json<crate::services::messages::DailyTrainReminderRunStats>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let stats = crate::services::messages::run_daily_train_reminders(
+        &state.db,
+        &state.wechat,
+        state.ephemeral.as_ref(),
+        &state.config.weapp_subscribe,
+        query.limit,
+    )
+    .await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "messages.daily_train_reminders_run",
+        &ip,
+        json!({
+            "scannedUsers": stats.scanned_users,
+            "sentMessages": stats.sent_messages,
+            "failed": stats.failed,
+        }),
+    )
+    .await;
+    Ok(Json(stats))
+}
+
+pub async fn admin_weapp_subscription_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::services::messages::WeappSubscriptionStatsResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let stats = crate::services::messages::get_weapp_subscription_stats(&state.db).await?;
     Ok(Json(stats))
 }

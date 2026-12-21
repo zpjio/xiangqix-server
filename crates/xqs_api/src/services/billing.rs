@@ -935,6 +935,17 @@ pub async fn settle_dolopay_webhook(
             Some(&dedupe),
         )
         .await;
+        let _ = crate::services::messages::try_notify_weapp_account_change(
+            &state.db,
+            &state.wechat,
+            state.ephemeral.as_ref(),
+            &state.config.weapp_subscribe,
+            user_id,
+            "账号权益状态变更",
+            "您的服务状态已同步更新，本地功能可继续使用",
+            None,
+        )
+        .await;
     }
 
     if granted_entitlement {
@@ -948,13 +959,25 @@ pub async fn settle_dolopay_webhook(
         .ok()
         .flatten();
         let dedupe = format!("activated:dolopay:{}", payload.order_id);
+        let effective_end = end_ms_opt.flatten();
         crate::services::messages::notify_membership_activated(
             &state.db,
             user_id,
             &plan_code,
-            end_ms_opt.flatten(),
+            effective_end,
             "扫码支付",
             Some(&dedupe),
+        )
+        .await;
+        let _ = crate::services::messages::try_notify_weapp_account_change(
+            &state.db,
+            &state.wechat,
+            state.ephemeral.as_ref(),
+            &state.config.weapp_subscribe,
+            user_id,
+            "账号权益已更新",
+            "您的云同步与专业权益状态已生效",
+            effective_end,
         )
         .await;
     }

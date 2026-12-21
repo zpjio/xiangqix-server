@@ -34,6 +34,30 @@ fn merge_cors_origins(extra_csv: Option<&str>) -> Vec<String> {
 }
 
 #[derive(Clone, Debug)]
+pub struct WeappSubscribeFieldMap {
+    pub title_key: String,
+    pub detail_key: String,
+    pub time_key: Option<String>,
+}
+
+impl Default for WeappSubscribeFieldMap {
+    fn default() -> Self {
+        Self {
+            title_key: "thing1".to_string(),
+            detail_key: "thing2".to_string(),
+            time_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WeappSubscribeConfig {
+    pub account: WeappSubscribeFieldMap,
+    pub daily_train: WeappSubscribeFieldMap,
+    pub challenge: WeappSubscribeFieldMap,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub bind_addr: String,
     pub database_url: String,
@@ -51,6 +75,7 @@ pub struct Config {
     pub wx_secret: Option<String>,
     pub wx_qr_page: String,
     pub wx_env_version: String,
+    pub weapp_subscribe: WeappSubscribeConfig,
     pub smtp_host: Option<String>,
     pub smtp_port: u16,
     pub smtp_user: Option<String>,
@@ -115,6 +140,7 @@ impl Default for Config {
             wx_secret: None,
             wx_qr_page: "pages/qr-confirm/index".to_string(),
             wx_env_version: "release".to_string(),
+            weapp_subscribe: WeappSubscribeConfig::default(),
             smtp_host: None,
             smtp_port: 465,
             smtp_user: None,
@@ -214,6 +240,27 @@ impl Config {
                 cfg.wx_env_version = v;
             }
         }
+        if let Some(v) = env_non_empty("WX_SUB_ACCOUNT_TITLE_KEY") {
+            cfg.weapp_subscribe.account.title_key = v;
+        }
+        if let Some(v) = env_non_empty("WX_SUB_ACCOUNT_DETAIL_KEY") {
+            cfg.weapp_subscribe.account.detail_key = v;
+        }
+        cfg.weapp_subscribe.account.time_key = env_non_empty("WX_SUB_ACCOUNT_TIME_KEY");
+        if let Some(v) = env_non_empty("WX_SUB_DAILY_TRAIN_TITLE_KEY") {
+            cfg.weapp_subscribe.daily_train.title_key = v;
+        }
+        if let Some(v) = env_non_empty("WX_SUB_DAILY_TRAIN_DETAIL_KEY") {
+            cfg.weapp_subscribe.daily_train.detail_key = v;
+        }
+        cfg.weapp_subscribe.daily_train.time_key = env_non_empty("WX_SUB_DAILY_TRAIN_TIME_KEY");
+        if let Some(v) = env_non_empty("WX_SUB_CHALLENGE_TITLE_KEY") {
+            cfg.weapp_subscribe.challenge.title_key = v;
+        }
+        if let Some(v) = env_non_empty("WX_SUB_CHALLENGE_DETAIL_KEY") {
+            cfg.weapp_subscribe.challenge.detail_key = v;
+        }
+        cfg.weapp_subscribe.challenge.time_key = env_non_empty("WX_SUB_CHALLENGE_TIME_KEY");
 
         cfg.smtp_host = env_non_empty("XQS_SMTP_HOST");
         if let Some(p) = env_u64("XQS_SMTP_PORT") {
