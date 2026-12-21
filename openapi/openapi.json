@@ -2143,6 +2143,28 @@
         ],
         "type": "object"
       },
+      "ServerMetaResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MetaResponse"
+          },
+          {
+            "properties": {
+              "weappSubscribeTemplates": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/WeappSubscribeTemplatesDto"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
       "ShareSnapshotResponse": {
         "properties": {
           "code": {
@@ -2766,6 +2788,29 @@
           "deviceName",
           "appVersion"
         ],
+        "type": "object"
+      },
+      "WeappSubscribeTemplatesDto": {
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "challenge": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dailyTrain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "WeappSubscriptionItem": {
@@ -4948,7 +4993,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/MetaResponse"
+                  "$ref": "#/components/schemas/ServerMetaResponse"
                 }
               }
             },

@@ -176,6 +176,8 @@ use xq_sync_proto::{
         MetaFeatureFlags,
         MetaMinClientVersions,
         MetaResponse,
+        crate::routes::meta::ServerMetaResponse,
+        crate::routes::meta::WeappSubscribeTemplatesDto,
         HealthResponse,
         crate::routes::admin::AdminDownloadStatsResponse,
         crate::routes::admin::DownloadFileStatDto,

@@ -1113,6 +1113,7 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let fields = WeappSubscribeFieldMap {
+            template_id: None,
             title_key: "phrase1".to_string(),
             detail_key: "thing2".to_string(),
             time_key: Some("time3".to_string()),
@@ -1132,6 +1133,7 @@ mod tests {
         assert_eq!(payload["time3"]["value"], "2026-12-21 10:30");
 
         let date_fields = WeappSubscribeFieldMap {
+            template_id: None,
             title_key: "thing1".to_string(),
             detail_key: "thing4".to_string(),
             time_key: Some("date3".to_string()),
@@ -1145,6 +1147,16 @@ mod tests {
         .expect("date payload should build");
         assert_eq!(date_payload["date3"]["value"], "2026-12-21");
         assert!(date_payload.get("thing2").is_none());
+    }
+
+    #[test]
+    fn weapp_subscribe_name_field_enforces_wechat_rules() {
+        assert_eq!(format_weapp_field_value("name1", "棋友Alex123"), "棋友");
+        assert_eq!(
+            format_weapp_field_value("name1", "GrandMaster99"),
+            "GrandMaster"
+        );
+        assert_eq!(format_weapp_field_value("name1", "123456"), "棋友");
     }
 }
 
@@ -1373,6 +1385,27 @@ fn format_weapp_field_value(key: &str, raw: &str) -> String {
             "状态更新".to_string()
         } else {
             filtered
+        }
+    } else if key.starts_with("name") {
+        // WeChat `name` rule: <=10 pure Chinese chars OR <=20 pure ASCII letters, no digits/mixing.
+        let cjk: String = trimmed
+            .chars()
+            .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+            .take(10)
+            .collect();
+        if !cjk.is_empty() {
+            cjk
+        } else {
+            let ascii: String = trimmed
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .take(20)
+                .collect();
+            if ascii.is_empty() {
+                "棋友".to_string()
+            } else {
+                ascii
+            }
         }
     } else if key.starts_with("character_string") {
         trimmed

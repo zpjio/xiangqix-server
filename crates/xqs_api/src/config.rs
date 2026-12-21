@@ -35,6 +35,7 @@ fn merge_cors_origins(extra_csv: Option<&str>) -> Vec<String> {
 
 #[derive(Clone, Debug)]
 pub struct WeappSubscribeFieldMap {
+    pub template_id: Option<String>,
     pub title_key: String,
     pub detail_key: String,
     pub time_key: Option<String>,
@@ -43,6 +44,7 @@ pub struct WeappSubscribeFieldMap {
 impl Default for WeappSubscribeFieldMap {
     fn default() -> Self {
         Self {
+            template_id: None,
             title_key: "thing1".to_string(),
             detail_key: "thing2".to_string(),
             time_key: None,
@@ -240,6 +242,10 @@ impl Config {
                 cfg.wx_env_version = v;
             }
         }
+        cfg.weapp_subscribe.account.template_id = env_non_empty("WX_SUB_ACCOUNT_TEMPLATE_ID");
+        cfg.weapp_subscribe.daily_train.template_id =
+            env_non_empty("WX_SUB_DAILY_TRAIN_TEMPLATE_ID");
+        cfg.weapp_subscribe.challenge.template_id = env_non_empty("WX_SUB_CHALLENGE_TEMPLATE_ID");
         if let Some(v) = env_non_empty("WX_SUB_ACCOUNT_TITLE_KEY") {
             cfg.weapp_subscribe.account.title_key = v;
         }
