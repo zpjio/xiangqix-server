@@ -14,9 +14,10 @@ use xq_sync_proto::ProblemDetails;
 use crate::error::ApiError;
 use crate::jwt::sha256_hex;
 use crate::state::AppState;
-use crate::xiangqi_validate::validate_training_puzzle;
+use crate::xiangqi_validate::{build_board_preview, validate_training_puzzle};
 
 const VALID_KINDS: &[&str] = &["tactic", "endgame", "blindfold", "anti_trap", "daily"];
+const VALID_TIERS: &[&str] = &["free", "pro"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +32,8 @@ pub struct TrainingPuzzleDto {
     pub meta: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_client_version: Option<String>,
+    pub access_tier: String,
+    pub pack_tag: String,
     pub sort_order: i32,
     pub is_active: bool,
     pub version: i64,
@@ -66,6 +69,10 @@ pub struct UpsertTrainingPuzzleRequest {
     pub solution_iccs: Vec<String>,
     #[serde(default = "default_meta_obj")]
     pub meta: Value,
+    #[serde(default = "default_free_tier")]
+    pub access_tier: String,
+    #[serde(default)]
+    pub pack_tag: String,
     pub min_client_version: Option<String>,
     #[serde(default)]
     pub sort_order: i32,
@@ -88,6 +95,10 @@ pub struct BatchImportTrainingPuzzlesResponse {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_free_tier() -> String {
+    "free".to_string()
 }
 
 fn default_meta_obj() -> Value {
@@ -189,6 +200,12 @@ fn validate_upsert_request(
     if req.title.trim().is_empty() || req.title.chars().count() > 120 {
         return Err(("invalid_title", "title 不能为空且不超过 120 字".to_string()));
     }
+    if !VALID_TIERS.contains(&req.access_tier.as_str()) {
+        return Err((
+            "invalid_access_tier",
+            "accessTier 必须为 free 或 pro".to_string(),
+        ));
+    }
     if req.is_active {
         validate_training_puzzle(&req.fen, &req.solution_iccs)
             .map_err(|msg| ("illegal_xiangqi_puzzle", msg))?;
@@ -225,6 +242,12 @@ fn row_to_dto(row: &sqlx::postgres::PgRow) -> Result<TrainingPuzzleDto, ApiError
             .map_err(|e| ApiError::internal(e.to_string()))?,
         solution_iccs,
         meta,
+        access_tier: row
+            .try_get("access_tier")
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        pack_tag: row
+            .try_get("pack_tag")
+            .map_err(|e| ApiError::internal(e.to_string()))?,
         min_client_version: row
             .try_get("min_client_version")
             .map_err(|e| ApiError::internal(e.to_string()))?,
@@ -300,7 +323,7 @@ pub async fn list_training_puzzles(
     let rows = sqlx::query(
         r#"
         SELECT item_key, kind, title, category, category_label, fen, solution_iccs, meta_json,
-               min_client_version, sort_order, is_active, version
+               access_tier, pack_tag, min_client_version, sort_order, is_active, version
         FROM training_puzzles
         WHERE ($1::text IS NULL OR kind = $1)
           AND version > $2
@@ -364,7 +387,7 @@ pub async fn admin_list_training_puzzles(
     let rows = sqlx::query(
         r#"
         SELECT item_key, kind, title, category, category_label, fen, solution_iccs, meta_json,
-               min_client_version, sort_order, is_active, version
+               access_tier, pack_tag, min_client_version, sort_order, is_active, version
         FROM training_puzzles
         WHERE ($1::text IS NULL OR kind = $1)
         ORDER BY kind ASC, sort_order ASC, version DESC
@@ -414,9 +437,9 @@ pub async fn admin_upsert_training_puzzle(
         r#"
         INSERT INTO training_puzzles (
             item_key, kind, title, category, category_label, fen, solution_iccs,
-            meta_json, min_client_version, sort_order, is_active, version, updated_at
+            meta_json, access_tier, pack_tag, min_client_version, sort_order, is_active, version, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('training_puzzles_version_seq'), NOW())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, nextval('training_puzzles_version_seq'), NOW())
         ON CONFLICT (item_key) DO UPDATE SET
             kind = EXCLUDED.kind,
             title = EXCLUDED.title,
@@ -425,13 +448,15 @@ pub async fn admin_upsert_training_puzzle(
             fen = EXCLUDED.fen,
             solution_iccs = EXCLUDED.solution_iccs,
             meta_json = EXCLUDED.meta_json,
+            access_tier = EXCLUDED.access_tier,
+            pack_tag = EXCLUDED.pack_tag,
             min_client_version = EXCLUDED.min_client_version,
             sort_order = EXCLUDED.sort_order,
             is_active = EXCLUDED.is_active,
             version = nextval('training_puzzles_version_seq'),
             updated_at = NOW()
         RETURNING item_key, kind, title, category, category_label, fen, solution_iccs, meta_json,
-                  min_client_version, sort_order, is_active, version
+                  access_tier, pack_tag, min_client_version, sort_order, is_active, version
         "#,
     )
     .bind(req.item_key.trim())
@@ -442,6 +467,8 @@ pub async fn admin_upsert_training_puzzle(
     .bind(req.fen.trim())
     .bind(sol_json)
     .bind(&req.meta)
+    .bind(req.access_tier.trim())
+    .bind(req.pack_tag.trim())
     .bind(req.min_client_version.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(req.sort_order)
     .bind(req.is_active)
@@ -497,9 +524,9 @@ pub async fn admin_import_training_puzzles(
             r#"
             INSERT INTO training_puzzles (
                 item_key, kind, title, category, category_label, fen, solution_iccs,
-                meta_json, min_client_version, sort_order, is_active, version, updated_at
+                meta_json, access_tier, pack_tag, min_client_version, sort_order, is_active, version, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('training_puzzles_version_seq'), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, nextval('training_puzzles_version_seq'), NOW())
             ON CONFLICT (item_key) DO UPDATE SET
                 kind = EXCLUDED.kind,
                 title = EXCLUDED.title,
@@ -508,6 +535,8 @@ pub async fn admin_import_training_puzzles(
                 fen = EXCLUDED.fen,
                 solution_iccs = EXCLUDED.solution_iccs,
                 meta_json = EXCLUDED.meta_json,
+                access_tier = EXCLUDED.access_tier,
+                pack_tag = EXCLUDED.pack_tag,
                 min_client_version = EXCLUDED.min_client_version,
                 sort_order = EXCLUDED.sort_order,
                 is_active = EXCLUDED.is_active,
@@ -524,6 +553,8 @@ pub async fn admin_import_training_puzzles(
         .bind(item.fen.trim())
         .bind(sol_json)
         .bind(&item.meta)
+        .bind(item.access_tier.trim())
+        .bind(item.pack_tag.trim())
         .bind(item.min_client_version.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .bind(item.sort_order)
         .bind(item.is_active)
@@ -579,4 +610,193 @@ pub async fn admin_delete_training_puzzle(
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingPuzzlePreviewItem {
+    pub item_key: String,
+    pub title: String,
+    pub kind: String,
+    pub access_tier: String,
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_to_move: Option<String>,
+    pub piece_count: usize,
+    pub board_rows: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPreviewTrainingPuzzlesResponse {
+    pub total: usize,
+    pub valid_count: usize,
+    pub invalid_count: usize,
+    pub results: Vec<TrainingPuzzlePreviewItem>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/admin/content/training-puzzles/preview",
+    tag = "Admin",
+    request_body = BatchImportTrainingPuzzlesRequest,
+    responses(
+        (status = 200, description = "Dry-run FEN & move validation with 9x10 board preview", body = BatchPreviewTrainingPuzzlesResponse),
+        (status = 401, description = "Unauthorized", body = ProblemDetails)
+    )
+)]
+pub async fn admin_preview_training_puzzles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchImportTrainingPuzzlesRequest>,
+) -> Result<Json<BatchPreviewTrainingPuzzlesResponse>, ApiError> {
+    require_admin_auth(&state, &headers).await?;
+    if req.items.is_empty() || req.items.len() > 200 {
+        return Err(ApiError::bad_request(
+            "invalid_batch_size",
+            "单次预览题量需在 1..=200 之间",
+        ));
+    }
+    let mut results = Vec::with_capacity(req.items.len());
+    let mut valid_count = 0usize;
+    for item in &req.items {
+        let preview = build_board_preview(&item.fen).ok();
+        let validation = validate_upsert_request(item);
+        let (valid, error) = match validation {
+            Ok(()) => {
+                valid_count += 1;
+                (true, None)
+            }
+            Err((_, msg)) => (false, Some(msg)),
+        };
+        results.push(TrainingPuzzlePreviewItem {
+            item_key: item.item_key.clone(),
+            title: item.title.clone(),
+            kind: item.kind.clone(),
+            access_tier: item.access_tier.clone(),
+            valid,
+            error,
+            side_to_move: preview.as_ref().map(|p| p.side_to_move.to_string()),
+            piece_count: preview.as_ref().map(|p| p.piece_count).unwrap_or(0),
+            board_rows: preview.map(|p| p.rows).unwrap_or_default(),
+        });
+    }
+    let total = results.len();
+    Ok(Json(BatchPreviewTrainingPuzzlesResponse {
+        total,
+        valid_count,
+        invalid_count: total - valid_count,
+        results,
+    }))
+}
+
+/// Self-contained Admin UI for training puzzle dry-run board preview, Free/Pro tiering, and import.
+pub async fn admin_training_puzzles_console() -> Response {
+    let html = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>象棋X · 云端题库校验预览与分级运营台</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background:#141210; color:#efe8dc; margin:0; padding:24px; }
+  h1 { font-size:20px; margin:0 0 12px; color:#f3d28a; }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+  input, textarea, select, button { background:#221f1b; color:#efe8dc; border:1px solid #3c352d; border-radius:8px; padding:8px 10px; font-size:13px; }
+  button { cursor:pointer; background:#9e2a2b; border-color:#b83b3c; font-weight:600; }
+  button.sec { background:#2d2822; border-color:#4b4238; }
+  textarea { width:100%; min-height:150px; font-family:ui-monospace, monospace; box-sizing:border-box; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap:14px; margin-top:16px; }
+  .card { background:#1d1a16; border:1px solid #352e27; border-radius:12px; padding:12px; }
+  .ok { color:#6ee7b7; } .err { color:#fca5a5; }
+  .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; margin-left:6px; background:#2e2820; }
+  .badge.pro { background:#78350f; color:#fde68a; }
+  .board { display:grid; grid-template-columns:repeat(9, 26px); gap:2px; background:#d8bc8c; padding:6px; border-radius:6px; width:max-content; margin-top:8px; }
+  .cell { width:26px; height:26px; display:flex; align-items:center; justify-content:center; font-size:13px; font-weight:700; border-radius:50%; }
+  .red { background:#faf3e3; color:#b91c1c; border:1px solid #b91c1c; }
+  .blk { background:#292524; color:#fef3c7; border:1px solid #78716c; }
+</style>
+</head>
+<body>
+  <h1>象棋X · 云端题库导入预览与 Free/Pro 分级台</h1>
+  <div class="bar">
+    <input id="tok" type="password" placeholder="管理员 Token / adm_ 会话令牌" style="min-width:280px" />
+    <button class="sec" onclick="previewBatch()">校验并预览棋盘</button>
+    <button onclick="importBatch()">确认入库上线</button>
+    <button class="sec" onclick="loadList()">刷新线上题库</button>
+  </div>
+  <textarea id="jsonInput">[
+  {
+    "itemKey": "tactic-cloud-demo-1",
+    "kind": "tactic",
+    "title": "高兵铁门栓（云端示例）",
+    "category": "rook",
+    "categoryLabel": "车杀体系",
+    "accessTier": "free",
+    "packTag": "经典杀法进阶",
+    "fen": "3k5/4a4/3P5/9/2R6/9/9/4C4/9/4K4 w - - 0 1",
+    "solutionIccs": ["c5c9"],
+    "meta": { "mnemonic": "中炮镇中钉铁栓，重车肋道沉底斩。", "drillHint": "七路车沉底绝杀。" }
+  }
+]</textarea>
+  <div id="status" style="margin-top:10px;font-size:13px;"></div>
+  <div id="previewGrid" class="grid"></div>
+<script>
+const MAP = {K:'帥',A:'仕',B:'相',N:'傌',R:'俥',C:'炮',P:'兵',k:'將',a:'士',b:'象',n:'馬',r:'車',c:'砲',p:'卒'};
+function headers() {
+  const t = document.getElementById('tok').value.trim();
+  return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + t };
+}
+function renderBoard(rows) {
+  if (!rows || !rows.length) return '';
+  let html = '<div class="board">';
+  for (const r of rows) {
+    for (const ch of r) {
+      if (ch === '.') html += '<div class="cell"></div>';
+      else {
+        const cls = ch === ch.toUpperCase() ? 'red' : 'blk';
+        html += '<div class="cell ' + cls + '">' + (MAP[ch] || ch) + '</div>';
+      }
+    }
+  }
+  return html + '</div>';
+}
+async function previewBatch() {
+  const items = JSON.parse(document.getElementById('jsonInput').value);
+  const res = await fetch('/v1/admin/content/training-puzzles/preview', { method:'POST', headers:headers(), body:JSON.stringify({items}) });
+  const data = await res.json();
+  if (!res.ok) { document.getElementById('status').innerHTML = '<span class="err">' + (data.detail || JSON.stringify(data)) + '</span>'; return; }
+  document.getElementById('status').innerHTML = '共 ' + data.total + ' 题：<span class="ok">合法 ' + data.validCount + '</span> / <span class="err">非法 ' + data.invalidCount + '</span>';
+  document.getElementById('previewGrid').innerHTML = data.results.map(r =>
+    '<div class="card"><div><b>' + r.title + '</b><span class="badge ' + (r.accessTier==='pro'?'pro':'') + '">' + r.accessTier.toUpperCase() + '</span></div>' +
+    '<div style="font-size:12px;opacity:.8">' + r.itemKey + ' · ' + r.kind + '</div>' +
+    '<div class="' + (r.valid?'ok':'err') + '" style="margin-top:6px;font-size:12px">' + (r.valid ? '✅ 局面与着法合法' : '❌ ' + r.error) + '</div>' +
+    renderBoard(r.boardRows) + '</div>'
+  ).join('');
+}
+async function importBatch() {
+  const items = JSON.parse(document.getElementById('jsonInput').value);
+  const res = await fetch('/v1/admin/content/training-puzzles/import', { method:'POST', headers:headers(), body:JSON.stringify({items}) });
+  const data = await res.json();
+  document.getElementById('status').innerHTML = res.ok
+    ? '<span class="ok">已成功入库 ' + data.imported + ' 题（最新版本 v' + data.latestVersion + '）</span>'
+    : '<span class="err">入库失败：' + (data.detail || JSON.stringify(data)) + '</span>';
+}
+async function loadList() {
+  const res = await fetch('/v1/admin/content/training-puzzles', { headers:headers() });
+  const data = await res.json();
+  if (!res.ok) { document.getElementById('status').innerHTML = '<span class="err">' + (data.detail || '鉴权失败') + '</span>'; return; }
+  document.getElementById('status').innerHTML = '当前线上题库 v' + data.version + '，共 ' + data.items.length + ' 题';
+}
+</script>
+</body>
+</html>"#;
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
 }

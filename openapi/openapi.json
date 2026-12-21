@@ -91,6 +91,35 @@
         ],
         "type": "object"
       },
+      "BatchPreviewTrainingPuzzlesResponse": {
+        "properties": {
+          "invalidCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/TrainingPuzzlePreviewItem"
+            },
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "validCount": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "validCount",
+          "invalidCount",
+          "results"
+        ],
+        "type": "object"
+      },
       "BillingChannel": {
         "description": "Supported personal QR / payment channels.",
         "enum": [
@@ -2391,6 +2420,9 @@
       },
       "TrainingPuzzleDto": {
         "properties": {
+          "accessTier": {
+            "type": "string"
+          },
           "category": {
             "type": "string"
           },
@@ -2415,6 +2447,9 @@
               "string",
               "null"
             ]
+          },
+          "packTag": {
+            "type": "string"
           },
           "solutionIccs": {
             "items": {
@@ -2443,9 +2478,62 @@
           "fen",
           "solutionIccs",
           "meta",
+          "accessTier",
+          "packTag",
           "sortOrder",
           "isActive",
           "version"
+        ],
+        "type": "object"
+      },
+      "TrainingPuzzlePreviewItem": {
+        "properties": {
+          "accessTier": {
+            "type": "string"
+          },
+          "boardRows": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "itemKey": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "pieceCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sideToMove": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "itemKey",
+          "title",
+          "kind",
+          "accessTier",
+          "valid",
+          "pieceCount",
+          "boardRows"
         ],
         "type": "object"
       },
@@ -2519,6 +2607,9 @@
       },
       "UpsertTrainingPuzzleRequest": {
         "properties": {
+          "accessTier": {
+            "type": "string"
+          },
           "category": {
             "type": "string"
           },
@@ -2543,6 +2634,9 @@
               "string",
               "null"
             ]
+          },
+          "packTag": {
+            "type": "string"
           },
           "solutionIccs": {
             "items": {
@@ -2865,6 +2959,46 @@
               }
             },
             "description": "Validation failed on one or more puzzles"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Admin"
+        ]
+      }
+    },
+    "/v1/admin/content/training-puzzles/preview": {
+      "post": {
+        "operationId": "admin_preview_training_puzzles",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchImportTrainingPuzzlesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchPreviewTrainingPuzzlesResponse"
+                }
+              }
+            },
+            "description": "Dry-run FEN & move validation with 9x10 board preview"
           },
           "401": {
             "content": {

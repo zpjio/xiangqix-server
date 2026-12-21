@@ -440,6 +440,36 @@ pub fn validate_training_puzzle(fen: &str, solution_iccs: &[String]) -> Result<(
     Ok(())
 }
 
+/// Preview metadata extracted from a FEN for admin dry-run board rendering.
+pub struct BoardPreview {
+    pub side_to_move: &'static str,
+    pub piece_count: usize,
+    pub rows: Vec<String>,
+}
+
+pub fn build_board_preview(fen: &str) -> Result<BoardPreview, String> {
+    let (board, side) = parse_fen(fen)?;
+    let mut piece_count = 0usize;
+    let mut rows = Vec::with_capacity(10);
+    for row in &board {
+        let mut s = String::with_capacity(9);
+        for cell in row {
+            if let Some(ch) = cell {
+                piece_count += 1;
+                s.push(*ch);
+            } else {
+                s.push('.');
+            }
+        }
+        rows.push(s);
+    }
+    Ok(BoardPreview {
+        side_to_move: if side == Side::Red { "red" } else { "black" },
+        piece_count,
+        rows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

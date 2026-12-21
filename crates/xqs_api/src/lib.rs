@@ -428,6 +428,14 @@ pub fn build_router(state: AppState) -> Router {
                 .post(training_puzzles::admin_upsert_training_puzzle),
         )
         .route(
+            "/v1/admin/content/training-puzzles/preview",
+            post(training_puzzles::admin_preview_training_puzzles),
+        )
+        .route(
+            "/v1/admin/content/training-puzzles/ui",
+            get(training_puzzles::admin_training_puzzles_console),
+        )
+        .route(
             "/v1/admin/content/training-puzzles/import",
             post(training_puzzles::admin_import_training_puzzles),
         )
