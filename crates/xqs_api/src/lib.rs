@@ -42,6 +42,7 @@ use jwt::JwtKeys;
 use providers::dolopay::DoloPayClient;
 use providers::email::EmailSender;
 use providers::oss::OssClient;
+use providers::vision::VisionClient;
 use providers::wechat::WechatClient;
 pub use state::AppState;
 
@@ -93,6 +94,15 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         config.dolopay_notify_url.clone(),
         config.dolopay_return_url.clone(),
     );
+    let vision = VisionClient::new(
+        config.vision_api_base.clone(),
+        config.vision_api_key.clone(),
+        config.vision_model.clone(),
+        config.vision_timeout_sec,
+    );
+    if vision.is_configured() && config.features.vision_enabled {
+        tracing::info!(model = %vision.model(), "AI 拍照识谱已启用");
+    }
     let (qr_notify, _) = broadcast::channel(256);
 
     let oss = match (
@@ -136,6 +146,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         wechat: Arc::new(wechat),
         email: Arc::new(email),
         dolopay: Arc::new(dolopay),
+        vision: Arc::new(vision),
         oss,
         oss_dist,
         qr_notify,
@@ -280,6 +291,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/content/training-puzzles",
             get(training_puzzles::list_training_puzzles),
+        )
+        .route(
+            "/v1/vision/board-to-fen",
+            post(routes::vision::board_to_fen).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/vision/board-to-fen",
+            post(routes::vision::board_to_fen).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
         .route("/admin", get(routes::admin_static::admin_ui_index))
         .route("/admin/", get(routes::admin_static::admin_ui_index))

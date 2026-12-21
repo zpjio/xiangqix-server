@@ -85,6 +85,11 @@ pub struct Config {
     pub oss_dist_bucket: Option<String>,
     pub oss_access_key_id: Option<String>,
     pub oss_access_key_secret: Option<String>,
+    /// OpenAI-compatible 拍照识谱模型配置（默认对接阿里云百炼 DashScope qwen-vl-max）
+    pub vision_api_base: String,
+    pub vision_api_key: Option<String>,
+    pub vision_model: String,
+    pub vision_timeout_sec: u64,
 }
 
 impl Default for Config {
@@ -138,6 +143,10 @@ impl Default for Config {
             oss_dist_bucket: None,
             oss_access_key_id: None,
             oss_access_key_secret: None,
+            vision_api_base: crate::providers::vision::DEFAULT_VISION_API_BASE.to_string(),
+            vision_api_key: None,
+            vision_model: crate::providers::vision::DEFAULT_VISION_MODEL.to_string(),
+            vision_timeout_sec: crate::providers::vision::DEFAULT_VISION_TIMEOUT_SEC,
         }
     }
 }
@@ -243,6 +252,18 @@ impl Config {
             && cfg.dolopay_app_id.is_some()
             && cfg.dolopay_app_secret.is_some();
 
+        if let Some(v) = env_non_empty("XQS_VISION_API_BASE") {
+            cfg.vision_api_base = v;
+        }
+        cfg.vision_api_key = env_non_empty("XQS_VISION_API_KEY");
+        if let Some(v) = env_non_empty("XQS_VISION_MODEL") {
+            cfg.vision_model = v;
+        }
+        if let Some(v) = env_u64("XQS_VISION_TIMEOUT_SEC") {
+            cfg.vision_timeout_sec = v.clamp(5, 45);
+        }
+        let vision_configured = cfg.vision_api_key.is_some();
+
         cfg.features = MetaFeatureFlags {
             sync_enabled: env_bool("XQS_FLAG_SYNC_ENABLED", true),
             weapp_login_enabled: env_bool(
@@ -264,7 +285,7 @@ impl Config {
             sms_login_enabled: env_bool("XQS_FLAG_SMS_LOGIN_ENABLED", false),
             redeem_ui_enabled: env_bool("XQS_FLAG_REDEEM_UI_ENABLED", false),
             cloud_books_enabled: env_bool("XQS_FLAG_CLOUD_BOOKS_ENABLED", false),
-            vision_enabled: env_bool("XQS_FLAG_VISION_ENABLED", false),
+            vision_enabled: env_bool("XQS_FLAG_VISION_ENABLED", vision_configured),
             login_nudges_enabled: env_bool("XQS_FLAG_LOGIN_NUDGES_ENABLED", false),
             billing_enabled: env_bool("XQS_FLAG_BILLING_ENABLED", dolopay_configured),
         };

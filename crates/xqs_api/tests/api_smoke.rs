@@ -1639,6 +1639,7 @@ async fn e2e_email_login_device_evict_and_delete_me() {
         wechat,
         email: email_sender,
         dolopay,
+        vision: Arc::new(xqs_api::providers::vision::VisionClient::disabled()),
         oss: None,
         oss_dist: None,
         qr_notify,
