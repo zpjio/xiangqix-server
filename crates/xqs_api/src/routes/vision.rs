@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::extractors::AuthUser;
 use crate::providers::vision::VisionError;
 use crate::services::ai_gateway::{
-    compute_cost_fen, is_within_daily_budget, record_ai_usage, resolve_task_route, AiUsageRecord,
+    compute_cost_fen, is_within_daily_budget, record_ai_usage, resolve_task_route,
+    shanghai_day_key, AiUsageRecord,
 };
 use crate::services::entitlements::load_effective_entitlement_pool;
 use crate::state::AppState;
@@ -135,7 +136,7 @@ pub async fn board_to_fen(
     };
 
     let daily_limit = eff.features.vision_daily;
-    let vision_key = format!("vision:day:{}:{}", auth.user_id, now.format("%Y%m%d"));
+    let vision_key = format!("vision:day:{}:{}", auth.user_id, shanghai_day_key(now));
     let used_today = state
         .ephemeral
         .get(&vision_key)

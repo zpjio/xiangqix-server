@@ -8,6 +8,7 @@ use chrono::Utc;
 use xq_sync_proto::{HealthResponse, MetaResponse, ProblemDetails, PROTOCOL_VERSION};
 
 use crate::error::ApiError;
+use crate::services::ai_gateway::resolve_task_route;
 use crate::state::AppState;
 
 /// Process liveness probe.
@@ -78,13 +79,24 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<HealthResponse
     )
 )]
 pub async fn v1_meta(State(state): State<AppState>) -> Json<MetaResponse> {
+    let mut features = state.config.features.clone();
+    if !features.vision_enabled {
+        let route = resolve_task_route(&state, "vision_fallback").await;
+        if route.enabled
+            && (state.local_vision.is_ready()
+                || route.primary.is_some()
+                || route.fallback.is_some())
+        {
+            features.vision_enabled = true;
+        }
+    }
     Json(MetaResponse {
         service: "xiangqix-server".to_string(),
         api_version: "v1".to_string(),
         protocol_version: PROTOCOL_VERSION,
         login_methods: state.config.login_methods(),
         min_client_versions: state.config.min_client_versions.clone(),
-        features: state.config.features.clone(),
+        features,
         server_time_ms: Utc::now().timestamp_millis(),
     })
 }
