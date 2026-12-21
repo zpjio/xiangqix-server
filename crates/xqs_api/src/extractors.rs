@@ -49,7 +49,7 @@ impl FromRequestParts<AppState> for AuthUser {
 
         let row = sqlx::query(
             r#"
-            SELECT s.revoked_at, s.expires_at, u.status
+            SELECT s.revoked_at, s.expires_at, s.last_seen_at, u.status
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.id = $1 AND s.user_id = $2
@@ -69,6 +69,7 @@ impl FromRequestParts<AppState> for AuthUser {
 
         let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
         let expires_at: DateTime<Utc> = row.get("expires_at");
+        let last_seen_at: DateTime<Utc> = row.get("last_seen_at");
         let status: String = row.get("status");
 
         if revoked_at.is_some() || expires_at <= now {
@@ -82,6 +83,28 @@ impl FromRequestParts<AppState> for AuthUser {
                 "account_disabled",
                 format!("account is in '{status}' state"),
             ));
+        }
+
+        // Throttled async presence touch (at most once per 5 minutes per session)
+        // so admin online / 24h active metrics stay accurate without DB write amplification.
+        if now.signed_duration_since(last_seen_at) >= chrono::Duration::minutes(5) {
+            let db = state.db.clone();
+            let sid = claims.sid;
+            tokio::spawn(async move {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE sessions
+                    SET last_seen_at = $2
+                    WHERE id = $1
+                      AND revoked_at IS NULL
+                      AND last_seen_at < $2 - interval '5 minutes'
+                    "#,
+                )
+                .bind(sid)
+                .bind(now)
+                .execute(&db)
+                .await;
+            });
         }
 
         Ok(Self {
