@@ -10,6 +10,8 @@ pub mod providers;
 pub mod routes;
 pub mod services;
 pub mod state;
+pub mod training_puzzles;
+pub mod xiangqi_validate;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -271,6 +273,10 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/content/daily-puzzles",
             get(routes::content::list_daily_puzzles),
         )
+        .route(
+            "/v1/content/training-puzzles",
+            get(training_puzzles::list_training_puzzles),
+        )
         .route("/admin", get(routes::admin_static::admin_ui_index))
         .route("/admin/", get(routes::admin_static::admin_ui_index))
         .route("/admin/{*path}", get(routes::admin_static::admin_ui_static))
@@ -415,6 +421,19 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/admin/content/puzzle-pool/{puzzle_id}",
             axum::routing::patch(routes::admin::admin_patch_puzzle_pool)
                 .delete(routes::admin::admin_delete_puzzle_pool),
+        )
+        .route(
+            "/v1/admin/content/training-puzzles",
+            get(training_puzzles::admin_list_training_puzzles)
+                .post(training_puzzles::admin_upsert_training_puzzle),
+        )
+        .route(
+            "/v1/admin/content/training-puzzles/import",
+            post(training_puzzles::admin_import_training_puzzles),
+        )
+        .route(
+            "/v1/admin/content/training-puzzles/{item_key}",
+            delete(training_puzzles::admin_delete_training_puzzle),
         );
 
     // 主路由：带 30s 超时 + 管理端 IP/会话防伪造护栏 + 通用安全头
