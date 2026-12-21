@@ -238,6 +238,14 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::messages::create_desktop_handoff),
         )
         .route(
+            "/v1/share/snapshots",
+            post(routes::messages::create_share_snapshot),
+        )
+        .route(
+            "/v1/share/snapshots/{code}",
+            get(routes::messages::get_share_snapshot),
+        )
+        .route(
             "/v1/messages/{source}/{id}",
             delete(routes::messages::delete_message),
         )

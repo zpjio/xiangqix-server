@@ -3,6 +3,7 @@
 //! - Segmented broadcast campaigns (`inbox_campaigns`) with per-user read/delete tracking
 //! - Platform filtering (`desktop` | `h5` | `weapp`) to keep WeChat Mini Program strictly compliant.
 
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -1418,4 +1419,140 @@ pub async fn create_desktop_handoff_message(
     .fetch_one(pool)
     .await?;
     Ok(existing_id)
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateShareSnapshotRequest {
+    pub token: String,
+    #[serde(default)]
+    pub with_wxacode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateShareSnapshotResponse {
+    pub code: String,
+    pub scene: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wxacode_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSnapshotResponse {
+    pub code: String,
+    pub token: String,
+}
+
+const MAX_SHARE_TOKEN_BYTES: usize = 12 * 1024;
+const SHARE_SNAPSHOT_TTL_DAYS: i64 = 90;
+const SHARE_WXACODE_CACHE_SECS: u64 = 24 * 3600;
+const SHARE_WEAPP_LANDING_PAGE: &str = "pages/index/index";
+
+fn derive_share_snapshot_code(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(10);
+    for b in &digest[..5] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub async fn create_share_snapshot(
+    pool: &PgPool,
+    wechat: &WechatClient,
+    ephemeral: &dyn EphemeralStore,
+    req: CreateShareSnapshotRequest,
+) -> Result<CreateShareSnapshotResponse, ApiError> {
+    let token = req.token.trim();
+    if token.is_empty() || token.len() > MAX_SHARE_TOKEN_BYTES {
+        return Err(ApiError::bad_request(
+            "invalid_share_token",
+            "分享局面口令无效或过长",
+        ));
+    }
+
+    let code = derive_share_snapshot_code(token);
+    let scene = format!("s_{code}");
+    let expires_at = Utc::now() + Duration::days(SHARE_SNAPSHOT_TTL_DAYS);
+
+    sqlx::query(
+        r#"
+        INSERT INTO share_snapshots (code, token, expires_at)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (code) DO UPDATE SET
+            expires_at = GREATEST(share_snapshots.expires_at, excluded.expires_at)
+        "#,
+    )
+    .bind(&code)
+    .bind(token)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+
+    let mut wxacode_data_url = None;
+    if req.with_wxacode {
+        let cache_key = format!("wx:share_qr:{code}");
+        if let Ok(Some(cached)) = ephemeral.get(&cache_key).await {
+            if !cached.is_empty() {
+                wxacode_data_url = Some(cached);
+            }
+        }
+        if wxacode_data_url.is_none() {
+            if let Ok(generated) = wechat
+                .mint_qr_code_data_url_for_page(&scene, SHARE_WEAPP_LANDING_PAGE, ephemeral)
+                .await
+            {
+                // Dev-mode SVG placeholder is not usable by WeChat canvas drawImage; only return real PNGs.
+                if generated.starts_with("data:image/png;base64,") {
+                    let _ = ephemeral
+                        .set_ex(&cache_key, &generated, SHARE_WXACODE_CACHE_SECS)
+                        .await;
+                    wxacode_data_url = Some(generated);
+                }
+            }
+        }
+    }
+
+    Ok(CreateShareSnapshotResponse {
+        code,
+        scene,
+        wxacode_data_url,
+    })
+}
+
+pub async fn get_share_snapshot(
+    pool: &PgPool,
+    raw_code: &str,
+) -> Result<ShareSnapshotResponse, ApiError> {
+    let code = raw_code.trim().to_ascii_lowercase();
+    if code.is_empty() || code.len() > 24 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad_request(
+            "invalid_share_code",
+            "无效的分享短码",
+        ));
+    }
+
+    let token: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT token
+        FROM share_snapshots
+        WHERE code = $1 AND expires_at > now()
+        LIMIT 1
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(token) = token else {
+        return Err(ApiError::not_found(
+            "share_snapshot_not_found",
+            "分享局面不存在或已过期",
+        ));
+    };
+
+    Ok(ShareSnapshotResponse { code, token })
 }

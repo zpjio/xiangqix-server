@@ -180,6 +180,18 @@ impl WechatClient {
         scene: &str,
         store: &dyn EphemeralStore,
     ) -> Result<String, ApiError> {
+        self.mint_qr_code_data_url_for_page(scene, &self.qr_page, store)
+            .await
+    }
+
+    pub async fn mint_qr_code_data_url_for_page(
+        &self,
+        scene: &str,
+        page: &str,
+        store: &dyn EphemeralStore,
+    ) -> Result<String, ApiError> {
+        let scene = scene.trim();
+        let page = page.trim();
         if scene.is_empty() || scene.len() > 32 {
             return Err(ApiError::bad_request(
                 "invalid_qr_scene",
@@ -204,11 +216,16 @@ impl WechatClient {
         };
 
         let token = self.get_stable_token(appid, secret, store, false).await?;
-        match self.fetch_wxacode(&token, scene).await {
+        let target_page = if page.is_empty() {
+            self.qr_page.as_str()
+        } else {
+            page
+        };
+        match self.fetch_wxacode(&token, scene, target_page).await {
             Ok(data_url) => Ok(data_url),
             Err(RetryOrError::ExpiredToken) => {
                 let fresh = self.get_stable_token(appid, secret, store, true).await?;
-                self.fetch_wxacode(&fresh, scene)
+                self.fetch_wxacode(&fresh, scene, target_page)
                     .await
                     .map_err(|e| match e {
                         RetryOrError::ExpiredToken => ApiError::service_unavailable(
@@ -295,7 +312,12 @@ impl WechatClient {
         Ok(access_token)
     }
 
-    async fn fetch_wxacode(&self, access_token: &str, scene: &str) -> Result<String, RetryOrError> {
+    async fn fetch_wxacode(
+        &self,
+        access_token: &str,
+        scene: &str,
+        page: &str,
+    ) -> Result<String, RetryOrError> {
         let check_path = self.env_version == "release";
         let resp = self
             .http
@@ -303,7 +325,7 @@ impl WechatClient {
             .query(&[("access_token", access_token)])
             .json(&json!({
                 "scene": scene,
-                "page": &self.qr_page,
+                "page": page,
                 "env_version": &self.env_version,
                 "check_path": check_path,
                 "width": 280,

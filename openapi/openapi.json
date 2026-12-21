@@ -394,6 +394,41 @@
         ],
         "type": "object"
       },
+      "CreateShareSnapshotRequest": {
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "withWxacode": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "CreateShareSnapshotResponse": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "scene": {
+            "type": "string"
+          },
+          "wxacodeDataUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "scene"
+        ],
+        "type": "object"
+      },
       "CreditLedgerEntryDto": {
         "description": "Single entry in the AI compute credit ledger (`GET /v1/me/credits`).",
         "properties": {
@@ -2045,6 +2080,21 @@
         "required": [
           "ok",
           "recorded"
+        ],
+        "type": "object"
+      },
+      "ShareSnapshotResponse": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "token"
         ],
         "type": "object"
       },
@@ -4401,6 +4451,87 @@
         },
         "tags": [
           "Entitlements"
+        ]
+      }
+    },
+    "/v1/share/snapshots": {
+      "post": {
+        "operationId": "create_share_snapshot",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateShareSnapshotRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateShareSnapshotResponse"
+                }
+              }
+            },
+            "description": "Share snapshot created (optionally with WeChat Mini Program sun code)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid share token"
+          }
+        },
+        "tags": [
+          "Messages"
+        ]
+      }
+    },
+    "/v1/share/snapshots/{code}": {
+      "get": {
+        "operationId": "get_share_snapshot",
+        "parameters": [
+          {
+            "description": "10-character share snapshot short code",
+            "in": "path",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareSnapshotResponse"
+                }
+              }
+            },
+            "description": "Share snapshot token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Snapshot not found or expired"
+          }
+        },
+        "tags": [
+          "Messages"
         ]
       }
     },

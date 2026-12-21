@@ -157,3 +157,47 @@ pub async fn create_desktop_handoff(
         message_id,
     }))
 }
+
+#[utoipa::path(
+    post,
+    path = "/v1/share/snapshots",
+    tag = "Messages",
+    request_body = msg_svc::CreateShareSnapshotRequest,
+    responses(
+        (status = 200, description = "Share snapshot created (optionally with WeChat Mini Program sun code)", body = msg_svc::CreateShareSnapshotResponse),
+        (status = 400, description = "Invalid share token", body = ProblemDetails)
+    )
+)]
+pub async fn create_share_snapshot(
+    State(state): State<AppState>,
+    Json(req): Json<msg_svc::CreateShareSnapshotRequest>,
+) -> Result<Json<msg_svc::CreateShareSnapshotResponse>, ApiError> {
+    let res = msg_svc::create_share_snapshot(
+        &state.db,
+        state.wechat.as_ref(),
+        state.ephemeral.as_ref(),
+        req,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/share/snapshots/{code}",
+    tag = "Messages",
+    params(
+        ("code" = String, Path, description = "10-character share snapshot short code")
+    ),
+    responses(
+        (status = 200, description = "Share snapshot token", body = msg_svc::ShareSnapshotResponse),
+        (status = 404, description = "Snapshot not found or expired", body = ProblemDetails)
+    )
+)]
+pub async fn get_share_snapshot(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> Result<Json<msg_svc::ShareSnapshotResponse>, ApiError> {
+    let res = msg_svc::get_share_snapshot(&state.db, &code).await?;
+    Ok(Json(res))
+}
