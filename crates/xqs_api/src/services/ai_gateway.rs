@@ -1,7 +1,7 @@
 //! AI Gateway service: encrypted provider secrets, dynamic task routing, daily budget guard, and token usage ledger.
 
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -276,15 +276,36 @@ pub fn compute_cost_fen(
     ((in_cost + out_cost) * 10_000.0).round() / 10_000.0
 }
 
+/// Asia/Shanghai (UTC+8) 固定时区偏移，与后台用量趋势报表按自然日切天保持一致。
+fn shanghai_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset")
+}
+
+/// 返回给定时刻所在北京时间（UTC+8）自然日 00:00:00 对应的 UTC 时间戳。
+pub fn shanghai_day_start_utc(now: DateTime<Utc>) -> DateTime<Utc> {
+    let tz = shanghai_offset();
+    let local_date = now.with_timezone(&tz).date_naive();
+    local_date
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight")
+        .and_local_timezone(tz)
+        .single()
+        .expect("fixed offset is unambiguous")
+        .with_timezone(&Utc)
+}
+
+/// 返回给定时刻对应的北京时间日期键（`YYYYMMDD`），用于每日额度计数。
+pub fn shanghai_day_key(now: DateTime<Utc>) -> String {
+    now.with_timezone(&shanghai_offset())
+        .format("%Y%m%d")
+        .to_string()
+}
+
 pub async fn is_within_daily_budget(pool: &PgPool, task_key: &str, daily_budget_fen: i32) -> bool {
     if daily_budget_fen <= 0 {
         return true;
     }
-    let today_start = Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let today_start = shanghai_day_start_utc(Utc::now());
     let spent: f64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(cost_fen), 0)::double precision FROM ai_usage_logs WHERE task_key = $1 AND created_at >= $2",
     )
@@ -369,5 +390,18 @@ mod tests {
         assert_eq!(mask_api_key("sk-1234567890abcd"), "sk-1***abcd");
         assert_eq!(mask_api_key("short"), "****");
         assert_eq!(mask_api_key(""), "");
+    }
+
+    #[test]
+    fn shanghai_day_helpers_align_to_utc_plus_8() {
+        // 2026-12-21 16:30:00 UTC == 2026-12-22 00:30:00 Asia/Shanghai
+        let ts = DateTime::parse_from_rfc3339("2026-12-21T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(shanghai_day_key(ts), "20261222");
+        assert_eq!(
+            shanghai_day_start_utc(ts).to_rfc3339(),
+            "2026-12-21T16:00:00+00:00"
+        );
     }
 }
