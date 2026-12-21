@@ -587,6 +587,12 @@
               "null"
             ]
           },
+          "flipped": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pgn": {
             "type": "string"
           },

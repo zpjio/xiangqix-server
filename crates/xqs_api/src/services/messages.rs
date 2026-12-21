@@ -1095,16 +1095,24 @@ mod tests {
     #[test]
     fn handoff_action_target_appends_non_negative_ply() {
         assert_eq!(
-            build_handoff_action_target("abc", None),
+            build_handoff_action_target("abc", None, None),
             "xiangqix://handoff/pgn/abc"
         );
         assert_eq!(
-            build_handoff_action_target("abc", Some(0)),
+            build_handoff_action_target("abc", Some(0), Some(false)),
             "xiangqix://handoff/pgn/abc?ply=0"
         );
         assert_eq!(
-            build_handoff_action_target("abc", Some(24)),
+            build_handoff_action_target("abc", Some(24), None),
             "xiangqix://handoff/pgn/abc?ply=24"
+        );
+        assert_eq!(
+            build_handoff_action_target("abc", Some(24), Some(true)),
+            "xiangqix://handoff/pgn/abc?ply=24&flipped=1"
+        );
+        assert_eq!(
+            build_handoff_action_target("abc", None, Some(true)),
+            "xiangqix://handoff/pgn/abc?flipped=1"
         );
     }
     #[test]
@@ -1346,6 +1354,8 @@ pub struct DesktopHandoffRequest {
     #[serde(default)]
     pub current_ply: Option<u32>,
     #[serde(default)]
+    pub flipped: Option<bool>,
+    #[serde(default)]
     pub total_moves: Option<u32>,
     #[serde(default)]
     pub branch_count: Option<u32>,
@@ -1363,10 +1373,22 @@ pub struct DesktopHandoffResponse {
 const MAX_HANDOFF_PGN_BYTES: usize = 32 * 1024;
 const HANDOFF_TARGET_PREFIX: &str = "xiangqix://handoff/pgn/";
 
-fn build_handoff_action_target(encoded_pgn: &str, current_ply: Option<u32>) -> String {
-    match current_ply {
-        Some(ply) => format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}?ply={ply}"),
-        None => format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}"),
+fn build_handoff_action_target(
+    encoded_pgn: &str,
+    current_ply: Option<u32>,
+    flipped: Option<bool>,
+) -> String {
+    let mut query = Vec::new();
+    if let Some(ply) = current_ply {
+        query.push(format!("ply={ply}"));
+    }
+    if flipped == Some(true) {
+        query.push("flipped=1".to_string());
+    }
+    if query.is_empty() {
+        format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}")
+    } else {
+        format!("{HANDOFF_TARGET_PREFIX}{encoded_pgn}?{}", query.join("&"))
     }
 }
 
@@ -1682,7 +1704,7 @@ pub async fn create_desktop_handoff_message(
     }
 
     let encoded_pgn = URL_SAFE_NO_PAD.encode(pgn.as_bytes());
-    let action_target = build_handoff_action_target(&encoded_pgn, req.current_ply);
+    let action_target = build_handoff_action_target(&encoded_pgn, req.current_ply, req.flipped);
     let title = format!("电脑续拆 · {title_core}");
 
     let mut summary_parts = Vec::new();
@@ -1709,6 +1731,7 @@ pub async fn create_desktop_handoff_message(
     title_core.hash(&mut hasher);
     pgn.hash(&mut hasher);
     req.current_ply.hash(&mut hasher);
+    req.flipped.unwrap_or(false).hash(&mut hasher);
     let dedupe_key = format!("handoff:{bucket}:{:x}", hasher.finish());
 
     let platforms = vec!["desktop".to_string()];
