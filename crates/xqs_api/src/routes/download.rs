@@ -488,15 +488,17 @@ async fn acquire_download_slot(store: &dyn EphemeralStore, dedupe_key: &str) -> 
 /// 且不受 UA 伪造/干扰词影响，如 iOS UA 含 "Macintosh"、Android UA 含 "Linux"）；
 /// 无已知扩展名时回退到 UA 关键词。
 fn infer_platform(ua: Option<&str>, key: &str) -> &'static str {
-    let ext = key
-        .rsplit('.')
-        .next()
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
+    let lower_key = key.to_ascii_lowercase();
+    if lower_key.ends_with(".app.tar.gz") {
+        return "macos";
+    }
+    let ext = lower_key.rsplit('.').next().unwrap_or_default();
+    match ext {
         "dmg" | "pkg" => return "macos",
         "exe" | "msi" => return "windows",
         "appimage" | "deb" | "rpm" => return "linux",
+        "apk" => return "android",
+        "ipa" => return "ios",
         _ => {}
     }
     if let Some(ua) = ua.map(str::to_ascii_lowercase) {
@@ -570,6 +572,23 @@ mod tests {
         // 窗口释放后可再次计数
         store.del(&key).await.unwrap();
         assert!(acquire_download_slot(&store, &key).await);
+    }
+
+    #[test]
+    fn infer_platform_recognizes_updater_tar_gz_and_mobile_packages() {
+        assert_eq!(
+            infer_platform(None, "dl/1.6.0/XiangqiX.app.tar.gz"),
+            "macos"
+        );
+        assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.dmg"), "macos");
+        assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX-setup.exe"), "windows");
+        assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.AppImage"), "linux");
+        assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.apk"), "android");
+        assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.ipa"), "ios");
+        assert_eq!(
+            infer_platform(None, "dl/assets/v7/xiangqix_v7_0.xqpack"),
+            "other"
+        );
     }
 
     #[test]
