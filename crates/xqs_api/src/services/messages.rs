@@ -1467,10 +1467,19 @@ pub async fn create_share_snapshot(
     req: CreateShareSnapshotRequest,
 ) -> Result<CreateShareSnapshotResponse, ApiError> {
     let token = req.token.trim();
-    if token.is_empty() || token.len() > MAX_SHARE_TOKEN_BYTES {
+    let is_valid_token_body = token
+        .strip_prefix("XQX1_")
+        .map(|body| {
+            !body.is_empty()
+                && body
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        })
+        .unwrap_or(false);
+    if !is_valid_token_body || token.len() > MAX_SHARE_TOKEN_BYTES {
         return Err(ApiError::bad_request(
             "invalid_share_token",
-            "分享局面口令无效或过长",
+            "分享局面口令格式无效或过长",
         ));
     }
 

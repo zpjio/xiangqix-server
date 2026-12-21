@@ -245,7 +245,11 @@ pub async fn render_share_landing_page(
         }
     }
 
-    let token_json = serde_json::to_string(&snap.token).unwrap_or_else(|_| "\"\"".to_string());
+    let token_json = serde_json::to_string(&snap.token)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
     let wxacode_block = if !wxacode_data_url.is_empty() {
         format!(
             r#"<div class="wxbox"><img src="{wxacode_data_url}" alt="微信小程序码" /><div><b>微信长按识别小程序码</b><p>直接进入象棋X小程序复刻此局</p></div></div>"#
@@ -326,8 +330,10 @@ function renderFen(fen) {{
       if (ch >= '1' && ch <= '9') {{
         for (let k = 0; k < Number(ch); k++) html += '<div class="cell"></div>';
       }} else {{
+        const label = PIECE_MAP[ch];
+        if (!label) continue;
         const cls = ch === ch.toUpperCase() ? 'red' : 'blk';
-        html += '<div class="cell ' + cls + '">' + (PIECE_MAP[ch] || ch) + '</div>';
+        html += '<div class="cell ' + cls + '">' + label + '</div>';
       }}
     }}
   }}
