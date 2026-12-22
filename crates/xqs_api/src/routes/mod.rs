@@ -12,3 +12,4 @@ pub mod messages;
 pub mod meta;
 pub mod sync;
 pub mod vision;
+pub mod vision_feedback;

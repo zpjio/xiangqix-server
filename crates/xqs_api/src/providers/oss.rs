@@ -109,9 +109,32 @@ impl OssClient {
         self.http.head(&url).headers(headers).send().await
     }
 
+    /// 通过内网 PUT 上传对象到 OSS（用于用户反馈样本等二进制文件存储）。
+    pub async fn put_object(
+        &self,
+        key: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Response, reqwest::Error> {
+        let (mut headers, url) = self.signed_request_with_content_type("PUT", key, content_type);
+        if let Ok(v) = HeaderValue::from_str(content_type) {
+            headers.insert(HeaderName::from_static("content-type"), v);
+        }
+        self.http.put(&url).headers(headers).body(body).send().await
+    }
+
+    fn signed_request(&self, method: &str, key: &str) -> (HeaderMap, String) {
+        self.signed_request_with_content_type(method, key, "")
+    }
+
     /// 构造签名请求的公共部分：请求 URL（key 已编码）+ Date/Host/Authorization 头。
     /// 签名使用未编码的 object key（阿里云 OSS v1 签名规范）。
-    fn signed_request(&self, method: &str, key: &str) -> (HeaderMap, String) {
+    fn signed_request_with_content_type(
+        &self,
+        method: &str,
+        key: &str,
+        content_type: &str,
+    ) -> (HeaderMap, String) {
         // virtual-hosted style：scheme://{bucket}.{endpoint_host}/{key}
         // （Host 头 `self.host` 已含 bucket 前缀，URL 路径不再重复 bucket）
         let parsed = Url::parse(&self.endpoint).expect("endpoint validated in new()");
@@ -132,7 +155,8 @@ impl OssClient {
         );
 
         let canonicalized_resource = format!("/{}/{}", self.bucket, key);
-        let string_to_sign = format!("{method}\n\n\n{date}\n{canonicalized_resource}");
+        let string_to_sign =
+            format!("{method}\n\n{content_type}\n{date}\n{canonicalized_resource}");
         let signature = self.sign(&string_to_sign);
         let authorization = format!("OSS {}:{}", self.access_key_id, signature);
         headers.insert(

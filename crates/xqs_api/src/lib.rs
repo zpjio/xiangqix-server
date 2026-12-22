@@ -317,6 +317,28 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/vision/board-to-fen",
             post(routes::vision::board_to_fen).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
+        .route(
+            "/v1/vision/feedback",
+            post(routes::vision_feedback::submit_vision_feedback)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/vision/feedback",
+            post(routes::vision_feedback::submit_vision_feedback)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/admin/vision/feedback",
+            get(routes::vision_feedback::admin_list_vision_feedback),
+        )
+        .route(
+            "/v1/admin/vision/feedback/export",
+            get(routes::vision_feedback::admin_export_vision_feedback),
+        )
+        .route(
+            "/v1/admin/vision/feedback/{id}",
+            axum::routing::patch(routes::vision_feedback::admin_update_vision_feedback),
+        )
         .route("/admin", get(routes::admin_static::admin_ui_index))
         .route("/admin/", get(routes::admin_static::admin_ui_index))
         .route("/admin/{*path}", get(routes::admin_static::admin_ui_static))
