@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -14,6 +14,7 @@ use xq_sync_proto::{
 
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
+use crate::routes::auth::{extract_client_ip, ClientPeer};
 use crate::services::messages as msg_svc;
 use crate::state::AppState;
 
@@ -159,6 +160,9 @@ pub async fn create_desktop_handoff(
     }))
 }
 
+const SHARE_SNAPSHOT_RL_WINDOW_SEC: u64 = 60;
+const SHARE_SNAPSHOT_RL_PER_MIN: i64 = 30;
+
 #[utoipa::path(
     post,
     path = "/v1/share/snapshots",
@@ -171,8 +175,25 @@ pub async fn create_desktop_handoff(
 )]
 pub async fn create_share_snapshot(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
     Json(req): Json<msg_svc::CreateShareSnapshotRequest>,
 ) -> Result<Json<msg_svc::CreateShareSnapshotResponse>, ApiError> {
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let rl_key = format!("share:snap:rl:{client_ip}");
+    if let Ok(cnt) = state
+        .ephemeral
+        .incr_with_ttl(&rl_key, SHARE_SNAPSHOT_RL_WINDOW_SEC)
+        .await
+    {
+        if cnt > SHARE_SNAPSHOT_RL_PER_MIN {
+            return Err(ApiError::too_many_requests(
+                "share_rate_limited",
+                "分享链接生成过于频繁，请稍后再试",
+            ));
+        }
+    }
+
     let res = msg_svc::create_share_snapshot(
         &state.db,
         state.wechat.as_ref(),
