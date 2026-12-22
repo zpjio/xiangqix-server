@@ -233,6 +233,133 @@ pub struct ShareLandingQuery {
     pub referral_code: Option<String>,
 }
 
+fn lookup_mbti_share_card(
+    token: &str,
+) -> Option<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+)> {
+    let raw = token.trim().strip_prefix("XQX1_MBTI_")?;
+    match raw.to_ascii_uppercase().as_str() {
+        "ATRF" => Some((
+            "ATRF",
+            "烈风奇袭客",
+            "炮",
+            "气韵近于《橘中秘》· 中炮急攻流",
+            "其疾如风，侵略如火，落子惊雷",
+        )),
+        "ATRM" => Some((
+            "ATRM",
+            "破军重炮手",
+            "车",
+            "气韵近于《适情雅趣》· 弃子破阵流",
+            "静观其变，蓄势千钧，一炮破千军",
+        )),
+        "ATCF" => Some((
+            "ATCF",
+            "快剑寻隙客",
+            "马",
+            "气韵近于《百局象棋谱》· 灵动快杀流",
+            "剑出无声，寸隙必争，快刃斩乱麻",
+        )),
+        "ATCM" => Some((
+            "ATCM",
+            "玉面算师",
+            "帅",
+            "气韵近于《橘中秘》· 精密入局流",
+            "胸有成竹，纤毫不爽，谈笑定乾坤",
+        )),
+        "ASRF" => Some((
+            "ASRF",
+            "铁骑先锋",
+            "车",
+            "气韵近于《自出洞来无敌手》· 渡河强推流",
+            "铁骑渡河，长驱直入，势如破竹",
+        )),
+        "ASRM" => Some((
+            "ASRM",
+            "破阵狂生",
+            "车",
+            "气韵近于《韬略元机》· 重兵破阵流",
+            "重兵合围，胆气过人，破阵见真章",
+        )),
+        "ASCF" => Some((
+            "ASCF",
+            "清风布局师",
+            "马",
+            "气韵近于《事林广记》· 轻灵先手流",
+            "行云流水，步步生风，先手入囊中",
+        )),
+        "ASCM" => Some((
+            "ASCM",
+            "经纬谋士",
+            "帅",
+            "气韵近于《梅花泉》· 经纬运子流",
+            "经纬纵横，运筹帷幄，一子定河山",
+        )),
+        "DTRF" => Some((
+            "DTRF",
+            "诡道伏兵",
+            "炮",
+            "气韵近于《梅花谱》· 屏风马奇袭流",
+            "藏锋于鞘，诱敌深入，反手定胜负",
+        )),
+        "DTRM" => Some((
+            "DTRM",
+            "藏锋刺客",
+            "马",
+            "气韵近于《心武残篇》· 藏锋反杀流",
+            "静若处子，动如脱兔，后发先至",
+        )),
+        "DTCF" => Some((
+            "DTCF",
+            "幽谷捕手",
+            "炮",
+            "气韵近于《梅花谱》· 后发制人流",
+            "波澜不惊，明察秋毫，一网收漏着",
+        )),
+        "DTCM" => Some((
+            "DTCM",
+            "冷面狙击客",
+            "士",
+            "气韵近于《渊深海阔》· 铁壁反制流",
+            "铁壁合围，洞若观火，精准破来锋",
+        )),
+        "DSRF" => Some((
+            "DSRF",
+            "太极推手",
+            "相",
+            "气韵近于《崇本堂梅花秘谱》· 柔劲化锋流",
+            "以柔克刚，随势而变，云淡风轻",
+        )),
+        "DSRM" => Some((
+            "DSRM",
+            "磐石诡士",
+            "相",
+            "气韵近于《竹香斋象戏谱》· 韧战缠斗流",
+            "外守如山，内藏机锋，久战显神威",
+        )),
+        "DSCF" => Some((
+            "DSCF",
+            "禅意守门人",
+            "仕",
+            "气韵近于《无双品梅花谱》· 守拙藏巧流",
+            "心静如水，守拙藏巧，举重若轻",
+        )),
+        "DSCM" => Some((
+            "DSCM",
+            "不动明王",
+            "帅",
+            "气韵近于《竹香斋象戏谱》· 滴水不漏流",
+            "不动如山，滴水不漏，寸土化千钧",
+        )),
+        _ => None,
+    }
+}
+
 pub async fn render_share_landing_page(
     State(state): State<AppState>,
     Path(code): Path<String>,
@@ -287,10 +414,102 @@ pub async fn render_share_landing_page(
     };
 
     let clean_ref = msg_svc::sanitize_referral_code(query.referral_code.as_deref());
+
+    // Dedicated Xuan-paper chess-style landing page for `XQX1_MBTI_XXXX` poster links
+    if let Some((mbti_code, mbti_title, piece_char, classic_echo, verse)) =
+        lookup_mbti_share_card(&snap.token)
+    {
+        let mbti_web_url = match clean_ref.as_deref() {
+            Some(r) => format!("https://app.xiangqix.com/?mbti={mbti_code}&ref={r}"),
+            None => format!("https://app.xiangqix.com/?mbti={mbti_code}"),
+        };
+        let mbti_wxacode_block = if !wxacode_data_url.is_empty() {
+            format!(
+                r#"<div class="wxbox"><img src="{wxacode_data_url}" alt="象棋X练棋助手小程序码" /><div class="wxmeta"><div class="wxtitle"><b>长按识别小程序码</b><span class="rec-tag">推荐</span></div><p>15 秒初测你的棋风，看看咱俩是「棋逢知音」还是「宿命劲敌」</p></div></div>"#
+            )
+        } else {
+            String::new()
+        };
+        let seal_top = &mbti_code[0..2];
+        let seal_bot = &mbti_code[2..4];
+        let html = format!(
+            r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>象棋X · 棋风录 · {mbti_title}</title>
+<meta property="og:title" content="象棋X · 棋风录 · {mbti_title} ({mbti_code})" />
+<meta property="og:description" content="{verse}。长按测测你的棋风，看看咱俩是棋逢知音还是宿命劲敌。" />
+<style>
+  body {{ font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Serif SC",sans-serif; background:#17130f; color:#231e18; margin:0; padding:20px 14px 36px; }}
+  .scroll {{ max-width:440px; margin:0 auto; background:linear-gradient(180deg,#f6f0e2 0%,#efe7d4 55%,#e8ddc5 100%); border-radius:16px; padding:22px 20px; border:1.5px solid rgba(154,102,28,.34); box-shadow:0 18px 42px rgba(0,0,0,.44); }}
+  .masthead {{ display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid rgba(154,102,28,.26); padding-bottom:12px; margin-bottom:20px; }}
+  .brand {{ font-family:"Noto Serif SC","Songti SC",serif; font-size:17px; font-weight:700; color:#231e18; }}
+  .brand-sub {{ font-size:11.5px; color:#736859; margin-top:2px; }}
+  .hero {{ display:flex; align-items:center; gap:14px; }}
+  .piece {{ width:64px; height:64px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; background:radial-gradient(circle at 32% 28%,#fbf7ed 0%,#efe5cf 72%,#dfd0b1 100%); border:2px solid rgba(130,88,26,.45); box-shadow:inset 0 0 0 4px rgba(158,38,35,.48); font-family:"Noto Serif SC","Songti SC",serif; font-size:30px; font-weight:700; color:#9e2623; }}
+  .hero-main {{ min-width:0; flex:1; }}
+  .title {{ font-family:"Noto Serif SC","Songti SC",serif; font-size:30px; font-weight:700; line-height:1.15; color:#201b15; margin:0; }}
+  .echo {{ font-family:"Noto Serif SC","Songti SC",serif; font-size:12.5px; color:#7b541b; margin-top:6px; }}
+  .seal {{ width:54px; height:54px; border-radius:8px; background:#9e2623; color:#faf6ee; flex-shrink:0; display:flex; flex-direction:column; align-items:center; justify-content:center; font-family:"JetBrains Mono",monospace; font-size:16px; font-weight:700; letter-spacing:3px; line-height:1.25; box-shadow:inset 0 0 0 2px rgba(250,246,238,.45); }}
+  .verse {{ margin:22px 0; padding:14px 12px; text-align:center; border-top:1px solid rgba(154,102,28,.28); border-bottom:1px solid rgba(154,102,28,.28); font-family:"Noto Serif SC","Songti SC",serif; font-size:17px; font-weight:600; color:#5e3e13; letter-spacing:1px; }}
+  .wxbox {{ display:flex; align-items:center; gap:13px; background:rgba(255,253,248,.86); border:1.5px solid rgba(186,134,48,.48); border-radius:14px; padding:12px 13px; margin-top:14px; }}
+  .wxbox img {{ width:90px; height:90px; border-radius:10px; flex-shrink:0; background:#fff; }}
+  .wxmeta {{ min-width:0; flex:1; }}
+  .wxtitle {{ display:flex; align-items:center; gap:6px; }}
+  .wxbox b {{ font-size:15px; color:#231c14; }}
+  .rec-tag {{ font-size:11px; font-weight:700; color:#fff; background:#9e2623; padding:1px 7px; border-radius:999px; }}
+  .wxbox p {{ margin:5px 0 0; font-size:12.5px; color:#5e5040; line-height:1.45; }}
+  .cta {{ display:block; width:100%; box-sizing:border-box; margin-top:14px; padding:13px 16px; border-radius:12px; text-align:center; text-decoration:none; font-size:14.5px; font-weight:600; background:linear-gradient(135deg,#9e2623 0%,#7e1c1a 100%); color:#faf6ee; }}
+  .foot {{ text-align:center; margin-top:12px; }}
+  .foot a {{ font-size:12px; color:#7a6e5e; text-decoration:none; border-bottom:1px dashed rgba(122,110,94,.45); padding-bottom:1px; }}
+</style>
+</head>
+<body>
+  <div class="scroll">
+    <div class="masthead">
+      <div>
+        <div class="brand">象棋X · 棋风录</div>
+        <div class="brand-sub">好友邀你测测象棋棋风与契合度</div>
+      </div>
+    </div>
+    <div class="hero">
+      <div class="piece">{piece_char}</div>
+      <div class="hero-main">
+        <h1 class="title">{mbti_title}</h1>
+        <div class="echo">{classic_echo}</div>
+      </div>
+      <div class="seal"><span>{seal_top}</span><span>{seal_bot}</span></div>
+    </div>
+    <div class="verse">{verse}</div>
+    {mbti_wxacode_block}
+    <a class="cta" href="{mbti_web_url}">网页版直接测测我的棋风</a>
+    <div class="foot"><a href="https://xiangqix.com">了解象棋X桌面版 · 专业引擎复盘</a></div>
+  </div>
+</body>
+</html>"##
+        );
+        return (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            html,
+        )
+            .into_response();
+    }
+
     let web_url = if snap.token.starts_with("#share=") {
         match clean_ref.as_deref() {
             Some(r) => format!("https://app.xiangqix.com/?ref={r}{}", snap.token),
             None => format!("https://app.xiangqix.com/{}", snap.token),
+        }
+    } else if snap.token.starts_with("XQX1_") {
+        match clean_ref.as_deref() {
+            Some(r) => format!("https://app.xiangqix.com/?xqx={}&ref={r}", snap.token),
+            None => format!("https://app.xiangqix.com/?xqx={}", snap.token),
         }
     } else {
         match clean_ref.as_deref() {

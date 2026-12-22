@@ -581,7 +581,10 @@ mod tests {
             "macos"
         );
         assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.dmg"), "macos");
-        assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX-setup.exe"), "windows");
+        assert_eq!(
+            infer_platform(None, "dl/1.6.0/XiangqiX-setup.exe"),
+            "windows"
+        );
         assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.AppImage"), "linux");
         assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.apk"), "android");
         assert_eq!(infer_platform(None, "dl/1.6.0/XiangqiX.ipa"), "ios");
