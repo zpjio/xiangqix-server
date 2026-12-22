@@ -241,7 +241,7 @@ pub async fn render_share_landing_page(
     let snap = match msg_svc::get_share_snapshot(&state.db, &code).await {
         Ok(s) => s,
         Err(_) => {
-            let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>象棋X · 分享局面已过期</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#181410;color:#efe8dc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}.card{background:#241e18;border:1px solid #3c3228;border-radius:16px;padding:28px;max-width:380px}a{display:inline-block;margin-top:16px;padding:10px 20px;border-radius:999px;background:#9e2623;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card"><h2>该分享局面不存在或已过期</h2><p style="opacity:.75;font-size:14px">让好友重新生成最新局面链接即可立即拆招。</p><a href="https://app.xiangqix.com">前往象棋X网页版</a></div></body></html>"#;
+            let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>象棋X · 分享局面已过期</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#181410;color:#efe8dc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}.card{background:#241e18;border:1px solid #3c3228;border-radius:16px;padding:28px;max-width:380px}a{display:inline-block;margin-top:16px;padding:10px 20px;border-radius:999px;background:#9e2623;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card"><h2>该分享局面不存在或已过期</h2><p style="opacity:.75;font-size:14px">让好友重新生成最新局面链接即可立即拆招。</p><a href="https://xiangqix.com">了解象棋X</a></div></body></html>"#;
             return (
                 StatusCode::NOT_FOUND,
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -280,7 +280,7 @@ pub async fn render_share_landing_page(
         .replace('&', "\\u0026");
     let wxacode_block = if !wxacode_data_url.is_empty() {
         format!(
-            r#"<div class="wxbox"><img src="{wxacode_data_url}" alt="象棋X练棋助手小程序码" /><div><b>长按识别小程序码</b><p>进入「象棋X练棋助手」直接续拆此局</p></div></div>"#
+            r#"<div class="wxbox"><img src="{wxacode_data_url}" alt="象棋X练棋助手小程序码" /><div class="wxmeta"><div class="wxtitle"><b>长按识别小程序码</b><span class="rec-tag">推荐</span></div><p>进入「象棋X练棋助手」直接续拆此局</p></div></div>"#
         )
     } else {
         String::new()
@@ -307,34 +307,43 @@ pub async fn render_share_landing_page(
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
 <title>象棋X · 邀君共参此局</title>
 <meta property="og:title" content="象棋X · 邀君共参此局" />
-<meta property="og:description" content="纹枰方寸，暗藏玄机。点开直达棋盘，从当前局面继续拆招。" />
+<meta property="og:description" content="纹枰方寸，暗藏玄机。长按识别小程序码，从当前局面继续拆招。" />
 <style>
-  body {{ font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Serif SC",sans-serif; background:#17130f; color:#f3eadc; margin:0; padding:18px 14px 36px; }}
-  .wrap {{ max-width:440px; margin:0 auto; background:#f2ead8; color:#2b231b; border-radius:20px; padding:18px; box-shadow:0 16px 40px rgba(0,0,0,.4); }}
+  body {{ font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Serif SC",sans-serif; background:#17130f; color:#f3eadc; margin:0; padding:18px 14px 32px; }}
+  .wrap {{ max-width:440px; margin:0 auto; background:#f2ead8; color:#2b231b; border-radius:20px; padding:18px; box-shadow:0 16px 40px rgba(0,0,0,.42); }}
   .head {{ display:flex; align-items:center; gap:12px; margin-bottom:12px; }}
   .logo {{ width:44px; height:44px; flex-shrink:0; display:block; border-radius:11px; box-shadow:0 2px 8px rgba(20,19,17,.22); }}
   .head-text {{ min-width:0; flex:1; }}
   h1 {{ font-size:18px; margin:0; line-height:1.3; font-weight:700; color:#231c14; }}
   .sub {{ font-size:12px; color:#6b5d4d; margin-top:3px; line-height:1.4; }}
-  .board-frame {{ background:linear-gradient(145deg,#4b3224,#261710); padding:10px; border-radius:14px; margin:12px 0; box-shadow:inset 0 1px 0 rgba(255,235,200,.14); }}
-  .board-wrap {{ position:relative; background:#e2c693; border-radius:6px; aspect-ratio:9/10; overflow:hidden; }}
+  /* 桌面版默认「熟宣紫檀」棋盘与棋子工艺 */
+  .board-frame {{ background:linear-gradient(145deg,#342219 0%,#241711 52%,#1B110D 100%); padding:11px; border-radius:14px; margin:12px 0; box-shadow:0 10px 24px rgba(10,6,3,.36), inset 0 1px 2px rgba(207,169,82,.22), inset 0 -2px 4px rgba(0,0,0,.55); }}
+  .board-wrap {{ position:relative; background:linear-gradient(160deg,#E6D2B0 0%,#DBC299 52%,#C8AA7A 100%); border-radius:6px; aspect-ratio:9/10; overflow:hidden; box-shadow:inset 0 0 18px rgba(58,43,33,.16); }}
   .board-grid {{ position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }}
   .board {{ position:relative; z-index:1; display:grid; grid-template-columns:repeat(9, 1fr); grid-template-rows:repeat(10, 1fr); width:100%; height:100%; }}
-  .cell {{ display:flex; align-items:center; justify-content:center; padding:3px; box-sizing:border-box; }}
-  .piece {{ width:100%; height:100%; max-width:34px; max-height:34px; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:700; border-radius:50%; box-shadow:0 1.5px 3px rgba(0,0,0,.28); line-height:1; }}
-  .red {{ background:radial-gradient(circle at 35% 30%,#fffaf0,#f3e2c3); color:#b3211e; border:1.5px solid #b3211e; }}
-  .blk {{ background:radial-gradient(circle at 35% 30%,#3d352e,#1d1915); color:#fcebc8; border:1.5px solid #8a7760; }}
-  .wxbox {{ display:flex; align-items:center; gap:12px; background:#fbf6ea; border:1px solid #dfd2b9; border-radius:12px; padding:10px 12px; margin-top:12px; }}
-  .wxbox img {{ width:86px; height:86px; border-radius:8px; flex-shrink:0; }}
+  .cell {{ display:flex; align-items:center; justify-content:center; padding:2px; box-sizing:border-box; }}
+  .piece {{ position:relative; width:90%; height:90%; max-width:36px; max-height:36px; display:flex; align-items:center; justify-content:center; font-family:"Noto Serif SC","Songti SC","STSong",serif; font-size:15px; font-weight:700; border-radius:50%; line-height:1; user-select:none; }}
+  .piece::after {{ content:""; position:absolute; inset:2.5px; border-radius:50%; pointer-events:none; }}
+  .red {{ background:radial-gradient(circle at 32% 28%,#EEDBB9 0%,#DCC094 42%,#C2A06E 78%,#9D7B4E 100%); color:#9E2D29; box-shadow:0 4px 8px -2px rgba(37,34,28,.46),0 1px 3px rgba(37,34,28,.28),inset 0 1.5px 2px rgba(247,237,216,.52),inset 0 -2.5px 5px rgba(82,52,24,.48); }}
+  .red::after {{ border:1.2px solid rgba(158,45,41,.82); }}
+  .blk {{ background:radial-gradient(circle at 32% 28%,#413A34 0%,#2C2622 45%,#1F1B18 80%,#161311 100%); color:#CFA952; box-shadow:0 4px 8px -2px rgba(10,6,3,.56),0 1px 3px rgba(10,6,3,.36),inset 0 1.5px 2px rgba(242,232,214,.16),inset 0 -2.5px 5px rgba(0,0,0,.58); }}
+  .blk::after {{ border:1.2px solid rgba(207,169,82,.76); }}
+  /* 小程序太阳码主推荐卡 */
+  .wxbox {{ display:flex; align-items:center; gap:13px; background:linear-gradient(135deg,#fffdf8 0%,#f7eedc 100%); border:1.5px solid rgba(186,134,48,.52); border-radius:14px; padding:12px 13px; margin-top:12px; box-shadow:0 4px 14px rgba(138,98,32,.10); }}
+  .wxbox img {{ width:90px; height:90px; border-radius:10px; flex-shrink:0; background:#fff; }}
+  .wxmeta {{ min-width:0; flex:1; }}
+  .wxtitle {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
   .wxbox b {{ font-size:15px; color:#231c14; }}
-  .wxbox p {{ margin:4px 0 0; font-size:12px; color:#6b5d4d; line-height:1.45; }}
+  .rec-tag {{ font-size:11px; font-weight:700; color:#fff; background:#9e2623; padding:1px 7px; border-radius:999px; line-height:1.5; }}
+  .wxbox p {{ margin:5px 0 0; font-size:12.5px; color:#5e5040; line-height:1.45; }}
+  /* 操作按钮：桌面版下载突出，口令次之，网页版低调收底 */
   .btns {{ display:flex; flex-direction:column; gap:8px; margin-top:12px; }}
-  button, a.btn {{ width:100%; box-sizing:border-box; padding:12px; border-radius:12px; font-size:14px; font-weight:600; text-align:center; text-decoration:none; border:none; cursor:pointer; display:block; }}
-  .primary {{ background:#9e2623; color:#fff; }}
+  button, a.btn {{ width:100%; box-sizing:border-box; padding:12px 14px; border-radius:12px; font-size:14px; font-weight:600; text-align:center; text-decoration:none; border:none; cursor:pointer; display:block; }}
+  .desktop-cta {{ background:linear-gradient(135deg,#241c15 0%,#14110e 100%); color:#f0d184; border:1px solid rgba(212,161,72,.45); box-shadow:0 4px 12px rgba(20,17,14,.22); }}
   .sec {{ background:#e4d7be; color:#2b231b; }}
-  .foot {{ display:flex; align-items:center; justify-content:space-between; margin-top:12px; padding-top:10px; border-top:1px solid rgba(43,35,27,.1); font-size:12px; color:#7b6d5b; }}
-  .foot a {{ color:#7b6d5b; text-decoration:none; }}
-  .toast {{ font-size:12px; color:#15803d; text-align:center; min-height:18px; margin-top:6px; }}
+  .toast {{ font-size:12px; color:#15803d; text-align:center; min-height:16px; margin-top:6px; }}
+  .web-quiet {{ text-align:center; margin-top:6px; }}
+  .web-quiet a {{ font-size:12px; color:#8a7c69; text-decoration:none; border-bottom:1px dashed rgba(138,124,105,.45); padding-bottom:1px; }}
 </style>
 </head>
 <body>
@@ -380,8 +389,8 @@ pub async fn render_share_landing_page(
     <div class="board-frame">
       <div class="board-wrap">
         <svg class="board-grid" viewBox="0 0 900 1000" preserveAspectRatio="none" aria-hidden="true">
-          <rect x="38" y="38" width="824" height="924" fill="none" stroke="#5c3e24" stroke-width="4" />
-          <g stroke="#6b4a2b" stroke-width="2.2">
+          <rect x="36" y="36" width="828" height="928" fill="none" stroke="#2B221C" stroke-opacity="0.82" stroke-width="4.5" />
+          <g stroke="#2B221C" stroke-opacity="0.74" stroke-width="2.2">
             <line x1="50" y1="50" x2="850" y2="50" /><line x1="50" y1="150" x2="850" y2="150" />
             <line x1="50" y1="250" x2="850" y2="250" /><line x1="50" y1="350" x2="850" y2="350" />
             <line x1="50" y1="450" x2="850" y2="450" /><line x1="50" y1="550" x2="850" y2="550" />
@@ -398,27 +407,44 @@ pub async fn render_share_landing_page(
             <line x1="350" y1="50" x2="550" y2="250" /><line x1="550" y1="50" x2="350" y2="250" />
             <line x1="350" y1="750" x2="550" y2="950" /><line x1="550" y1="750" x2="350" y2="950" />
           </g>
-          <text x="240" y="516" text-anchor="middle" fill="#6b4a2b" fill-opacity="0.72" font-family="'Noto Serif SC','Songti SC',serif" font-size="44" font-weight="600" letter-spacing="18">楚河</text>
-          <text x="660" y="516" text-anchor="middle" fill="#6b4a2b" fill-opacity="0.72" font-family="'Noto Serif SC','Songti SC',serif" font-size="44" font-weight="600" letter-spacing="18">漢界</text>
+          <g id="star-marks" fill="none" stroke="#2B221C" stroke-opacity="0.72" stroke-width="2.2"></g>
+          <text x="240" y="516" text-anchor="middle" fill="#3A2B21" fill-opacity="0.76" font-family="'Noto Serif SC','Songti SC',serif" font-size="44" font-weight="600" letter-spacing="18">楚河</text>
+          <text x="660" y="516" text-anchor="middle" fill="#3A2B21" fill-opacity="0.76" font-family="'Noto Serif SC','Songti SC',serif" font-size="44" font-weight="600" letter-spacing="18">漢界</text>
         </svg>
         <div class="board" id="board"></div>
       </div>
     </div>
     {wxacode_block}
     <div class="btns">
-      <a class="btn primary" href="{web_url}">在网页中打开</a>
+      <a class="btn desktop-cta" href="https://xiangqix.com">了解象棋X桌面版 · 专业引擎复盘</a>
       <button class="sec" onclick="copyToken()">复制棋局口令</button>
     </div>
     <div class="toast" id="toast"></div>
-    <div class="foot">
-      <span>象棋X · app.xiangqix.com</span>
-      <a href="https://xiangqix.com">了解桌面版 →</a>
-    </div>
+    <div class="web-quiet"><a href="{web_url}">也可在网页版中打开</a></div>
   </div>
 <script>
 const TOKEN = {token_json};
 const PIECE_MAP = {{K:'帥',A:'仕',B:'相',N:'傌',R:'俥',C:'炮',P:'兵',k:'將',a:'士',b:'象',n:'馬',r:'車',c:'砲',p:'卒'}};
 const GENERIC_TITLES = new Set(['导入 PGN 棋谱','导入PGN棋谱','桌面端导入','自建棋局','分享续拆棋局','本地对局','未命名对局','桌面打谱','新建对局','棋局推演']);
+function renderStarMarks() {{
+  const pts = [[2,1],[2,7],[7,1],[7,7],[3,0],[3,2],[3,4],[3,6],[3,8],[6,0],[6,2],[6,4],[6,6],[6,8]];
+  const g = document.getElementById('star-marks');
+  if (!g) return;
+  let d = '';
+  const gap = 8, len = 14;
+  for (const [r, c] of pts) {{
+    const x = 50 + c * 100, y = 50 + r * 100;
+    if (c > 0) {{
+      d += 'M' + (x - gap - len) + ' ' + (y - gap) + 'H' + (x - gap) + 'V' + (y - gap - len);
+      d += 'M' + (x - gap - len) + ' ' + (y + gap) + 'H' + (x - gap) + 'V' + (y + gap + len);
+    }}
+    if (c < 8) {{
+      d += 'M' + (x + gap + len) + ' ' + (y - gap) + 'H' + (x + gap) + 'V' + (y - gap - len);
+      d += 'M' + (x + gap + len) + ' ' + (y + gap) + 'H' + (x + gap) + 'V' + (y + gap + len);
+    }}
+  }}
+  g.innerHTML = '<path d="' + d + '" />';
+}}
 function decodePayload(tok) {{
   try {{
     const raw = tok.startsWith('XQX1_')
@@ -481,6 +507,7 @@ function renderBoard(payload) {{
   }}
   el.innerHTML = html;
 }}
+renderStarMarks();
 const data = decodePayload(TOKEN);
 if (data) {{
   const cleanTitle = (s) => (typeof s === 'string' && s.trim() && !GENERIC_TITLES.has(s.trim()) ? s.trim() : '');
