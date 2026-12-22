@@ -241,7 +241,7 @@ pub async fn render_share_landing_page(
     let snap = match msg_svc::get_share_snapshot(&state.db, &code).await {
         Ok(s) => s,
         Err(_) => {
-            let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>象棋X · 分享局面已过期</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#181410;color:#efe8dc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}.card{background:#241e18;border:1px solid #3c3228;border-radius:16px;padding:28px;max-width:380px}a{display:inline-block;margin-top:16px;padding:10px 20px;border-radius:999px;background:#9e2623;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card"><h2>该分享局面不存在或已过期</h2><p style="opacity:.75;font-size:14px">让好友重新生成最新局面链接即可立即拆招。</p><a href="https://xiangqix.com">前往象棋X官网</a></div></body></html>"#;
+            let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>象棋X · 分享局面已过期</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#181410;color:#efe8dc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}.card{background:#241e18;border:1px solid #3c3228;border-radius:16px;padding:28px;max-width:380px}a{display:inline-block;margin-top:16px;padding:10px 20px;border-radius:999px;background:#9e2623;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card"><h2>该分享局面不存在或已过期</h2><p style="opacity:.75;font-size:14px">让好友重新生成最新局面链接即可立即拆招。</p><a href="https://app.xiangqix.com">前往象棋X网页版</a></div></body></html>"#;
             return (
                 StatusCode::NOT_FOUND,
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -280,75 +280,145 @@ pub async fn render_share_landing_page(
         .replace('&', "\\u0026");
     let wxacode_block = if !wxacode_data_url.is_empty() {
         format!(
-            r#"<div class="wxbox"><img src="{wxacode_data_url}" alt="微信小程序码" /><div><b>微信长按识别小程序码</b><p>直接进入象棋X小程序复刻此局</p></div></div>"#
+            r#"<div class="wxbox"><img src="{wxacode_data_url}" alt="象棋X练棋助手小程序码" /><div><b>长按识别小程序码</b><p>进入「象棋X练棋助手」直接续拆此局</p></div></div>"#
         )
     } else {
         String::new()
     };
 
     let clean_ref = msg_svc::sanitize_referral_code(query.referral_code.as_deref());
-    let web_open_btn = if snap.token.starts_with("#share=") {
-        let web_url = match clean_ref.as_deref() {
+    let web_url = if snap.token.starts_with("#share=") {
+        match clean_ref.as_deref() {
             Some(r) => format!("https://app.xiangqix.com/?ref={r}{}", snap.token),
             None => format!("https://app.xiangqix.com/{}", snap.token),
-        };
-        format!(r#"<a class="btn sec" href="{web_url}">在网页版中直接互动续拆</a>"#)
+        }
     } else {
-        String::new()
+        match clean_ref.as_deref() {
+            Some(r) => format!("https://app.xiangqix.com/?ref={r}"),
+            None => "https://app.xiangqix.com".to_string(),
+        }
     };
 
     let html = format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
-<title>象棋X · 好友发来一局残局挑战</title>
-<meta property="og:title" content="象棋X · 好友发来一局残局挑战" />
-<meta property="og:description" content="点开查看当前棋盘局面，复制口令或扫码立即复刻拆招。" />
+<title>象棋X · 邀君共参此局</title>
+<meta property="og:title" content="象棋X · 邀君共参此局" />
+<meta property="og:description" content="纹枰方寸，暗藏玄机。点开直达棋盘，从当前局面继续拆招。" />
 <style>
   body {{ font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Serif SC",sans-serif; background:#17130f; color:#f3eadc; margin:0; padding:18px 14px 36px; }}
   .wrap {{ max-width:440px; margin:0 auto; background:#f2ead8; color:#2b231b; border-radius:20px; padding:18px; box-shadow:0 16px 40px rgba(0,0,0,.4); }}
-  .head {{ display:flex; align-items:center; gap:10px; margin-bottom:12px; }}
-  .logo {{ width:40px; height:40px; border-radius:10px; background:#9e2623; color:#faf4e8; display:flex; align-items:center; justify-content:center; font-size:22px; font-weight:700; flex-shrink:0; }}
-  h1 {{ font-size:18px; margin:0; line-height:1.25; }}
-  .sub {{ font-size:12px; color:#6b5d4d; margin-top:3px; }}
-  .board-frame {{ background:#3a2417; padding:10px; border-radius:12px; margin:12px 0; }}
-  .board {{ display:grid; grid-template-columns:repeat(9, 1fr); gap:2px; background:#dfc392; padding:6px; border-radius:6px; aspect-ratio:9/10; }}
-  .cell {{ display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:700; border-radius:50%; aspect-ratio:1/1; }}
-  .red {{ background:#fcf5e6; color:#b3211e; border:1.5px solid #b3211e; }}
-  .blk {{ background:#26211d; color:#fcebc8; border:1.5px solid #756553; }}
-  .wxbox {{ display:flex; align-items:center; gap:12px; background:#fbf6ea; border:1px solid #dfd2b9; border-radius:12px; padding:10px; margin-top:12px; }}
-  .wxbox img {{ width:88px; height:88px; border-radius:8px; flex-shrink:0; }}
-  .wxbox p {{ margin:4px 0 0; font-size:12px; color:#6b5d4d; }}
-  .btns {{ display:flex; flex-direction:column; gap:8px; margin-top:14px; }}
-  button, a.btn {{ width:100%; box-sizing:border-box; padding:12px; border-radius:12px; font-size:14px; font-weight:600; text-align:center; text-decoration:none; border:none; cursor:pointer; }}
+  .head {{ display:flex; align-items:center; gap:12px; margin-bottom:12px; }}
+  .logo {{ width:44px; height:44px; flex-shrink:0; display:block; border-radius:11px; box-shadow:0 2px 8px rgba(20,19,17,.22); }}
+  .head-text {{ min-width:0; flex:1; }}
+  h1 {{ font-size:18px; margin:0; line-height:1.3; font-weight:700; color:#231c14; }}
+  .sub {{ font-size:12px; color:#6b5d4d; margin-top:3px; line-height:1.4; }}
+  .board-frame {{ background:linear-gradient(145deg,#4b3224,#261710); padding:10px; border-radius:14px; margin:12px 0; box-shadow:inset 0 1px 0 rgba(255,235,200,.14); }}
+  .board-wrap {{ position:relative; background:#e2c693; border-radius:6px; aspect-ratio:9/10; overflow:hidden; }}
+  .board-grid {{ position:absolute; inset:0; width:100%; height:100%; display:block; pointer-events:none; }}
+  .board {{ position:relative; z-index:1; display:grid; grid-template-columns:repeat(9, 1fr); grid-template-rows:repeat(10, 1fr); width:100%; height:100%; }}
+  .cell {{ display:flex; align-items:center; justify-content:center; padding:3px; box-sizing:border-box; }}
+  .piece {{ width:100%; height:100%; max-width:34px; max-height:34px; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:700; border-radius:50%; box-shadow:0 1.5px 3px rgba(0,0,0,.28); line-height:1; }}
+  .red {{ background:radial-gradient(circle at 35% 30%,#fffaf0,#f3e2c3); color:#b3211e; border:1.5px solid #b3211e; }}
+  .blk {{ background:radial-gradient(circle at 35% 30%,#3d352e,#1d1915); color:#fcebc8; border:1.5px solid #8a7760; }}
+  .wxbox {{ display:flex; align-items:center; gap:12px; background:#fbf6ea; border:1px solid #dfd2b9; border-radius:12px; padding:10px 12px; margin-top:12px; }}
+  .wxbox img {{ width:86px; height:86px; border-radius:8px; flex-shrink:0; }}
+  .wxbox b {{ font-size:15px; color:#231c14; }}
+  .wxbox p {{ margin:4px 0 0; font-size:12px; color:#6b5d4d; line-height:1.45; }}
+  .btns {{ display:flex; flex-direction:column; gap:8px; margin-top:12px; }}
+  button, a.btn {{ width:100%; box-sizing:border-box; padding:12px; border-radius:12px; font-size:14px; font-weight:600; text-align:center; text-decoration:none; border:none; cursor:pointer; display:block; }}
   .primary {{ background:#9e2623; color:#fff; }}
   .sec {{ background:#e4d7be; color:#2b231b; }}
+  .foot {{ display:flex; align-items:center; justify-content:space-between; margin-top:12px; padding-top:10px; border-top:1px solid rgba(43,35,27,.1); font-size:12px; color:#7b6d5b; }}
+  .foot a {{ color:#7b6d5b; text-decoration:none; }}
   .toast {{ font-size:12px; color:#15803d; text-align:center; min-height:18px; margin-top:6px; }}
 </style>
 </head>
 <body>
   <div class="wrap">
     <div class="head">
-      <div class="logo">象</div>
-      <div>
-        <h1 id="title">象棋X · 残局拆招挑战</h1>
-        <div class="sub" id="sub">复制口令后打开象棋X小程序 / App / 桌面版即可复刻此局</div>
+      <svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-label="象棋X">
+        <defs>
+          <linearGradient id="xqGoldRing" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#F2D28B" />
+            <stop offset="50%" stop-color="#D4A148" />
+            <stop offset="100%" stop-color="#9A7026" />
+          </linearGradient>
+          <linearGradient id="xqSeal" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#E55346" />
+            <stop offset="100%" stop-color="#A82820" />
+          </linearGradient>
+          <clipPath id="xqSquircle"><rect x="2" y="2" width="60" height="60" rx="14" /></clipPath>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="14" fill="#141311" stroke="rgba(212,161,72,0.32)" stroke-width="1.5" />
+        <g clip-path="url(#xqSquircle)">
+          <rect x="9" y="9" width="46" height="46" rx="4" fill="none" stroke="#D4A148" stroke-width="1.15" stroke-opacity="0.28" />
+          <g stroke="#D4A148" stroke-width="0.9" stroke-opacity="0.22">
+            <line x1="20.5" y1="9" x2="20.5" y2="55" /><line x1="32" y1="9" x2="32" y2="55" /><line x1="43.5" y1="9" x2="43.5" y2="55" />
+            <line x1="9" y1="20.5" x2="55" y2="20.5" /><line x1="9" y1="32" x2="55" y2="32" /><line x1="9" y1="43.5" x2="55" y2="43.5" />
+          </g>
+          <g stroke="#D4A148" stroke-width="1.15" stroke-opacity="0.36">
+            <line x1="9" y1="9" x2="55" y2="55" /><line x1="55" y1="9" x2="9" y2="55" />
+            <line x1="20.5" y1="9" x2="43.5" y2="20.5" /><line x1="43.5" y1="9" x2="20.5" y2="20.5" />
+            <line x1="20.5" y1="43.5" x2="43.5" y2="55" /><line x1="43.5" y1="43.5" x2="20.5" y2="55" />
+          </g>
+        </g>
+        <circle cx="32" cy="32" r="20.5" fill="#141311" fill-opacity="0.94" stroke="url(#xqGoldRing)" stroke-width="2.1" />
+        <circle cx="32" cy="32" r="17.2" fill="none" stroke="#D4A148" stroke-width="0.7" stroke-opacity="0.34" />
+        <text x="32" y="41.5" text-anchor="middle" fill="#F4EFE6" font-family="'PingFang SC','Noto Serif SC',sans-serif" font-size="27.5" font-weight="800">象</text>
+        <rect x="46.2" y="46.2" width="9.6" height="9.6" rx="2.4" fill="#141311" />
+        <rect x="47.5" y="47.5" width="7" height="7" rx="1.5" fill="url(#xqSeal)" />
+      </svg>
+      <div class="head-text">
+        <h1 id="title">一方雅案 · 邀君共参</h1>
+        <div class="sub" id="sub">纹枰方寸，暗藏玄机，落子见真章</div>
       </div>
     </div>
-    <div class="board-frame"><div class="board" id="board"></div></div>
+    <div class="board-frame">
+      <div class="board-wrap">
+        <svg class="board-grid" viewBox="0 0 900 1000" preserveAspectRatio="none" aria-hidden="true">
+          <rect x="38" y="38" width="824" height="924" fill="none" stroke="#5c3e24" stroke-width="4" />
+          <g stroke="#6b4a2b" stroke-width="2.2">
+            <line x1="50" y1="50" x2="850" y2="50" /><line x1="50" y1="150" x2="850" y2="150" />
+            <line x1="50" y1="250" x2="850" y2="250" /><line x1="50" y1="350" x2="850" y2="350" />
+            <line x1="50" y1="450" x2="850" y2="450" /><line x1="50" y1="550" x2="850" y2="550" />
+            <line x1="50" y1="650" x2="850" y2="650" /><line x1="50" y1="750" x2="850" y2="750" />
+            <line x1="50" y1="850" x2="850" y2="850" /><line x1="50" y1="950" x2="850" y2="950" />
+            <line x1="50" y1="50" x2="50" y2="950" /><line x1="850" y1="50" x2="850" y2="950" />
+            <line x1="150" y1="50" x2="150" y2="450" /><line x1="150" y1="550" x2="150" y2="950" />
+            <line x1="250" y1="50" x2="250" y2="450" /><line x1="250" y1="550" x2="250" y2="950" />
+            <line x1="350" y1="50" x2="350" y2="450" /><line x1="350" y1="550" x2="350" y2="950" />
+            <line x1="450" y1="50" x2="450" y2="450" /><line x1="450" y1="550" x2="450" y2="950" />
+            <line x1="550" y1="50" x2="550" y2="450" /><line x1="550" y1="550" x2="550" y2="950" />
+            <line x1="650" y1="50" x2="650" y2="450" /><line x1="650" y1="550" x2="650" y2="950" />
+            <line x1="750" y1="50" x2="750" y2="450" /><line x1="750" y1="550" x2="750" y2="950" />
+            <line x1="350" y1="50" x2="550" y2="250" /><line x1="550" y1="50" x2="350" y2="250" />
+            <line x1="350" y1="750" x2="550" y2="950" /><line x1="550" y1="750" x2="350" y2="950" />
+          </g>
+          <text x="240" y="516" text-anchor="middle" fill="#6b4a2b" fill-opacity="0.72" font-family="'Noto Serif SC','Songti SC',serif" font-size="44" font-weight="600" letter-spacing="18">楚河</text>
+          <text x="660" y="516" text-anchor="middle" fill="#6b4a2b" fill-opacity="0.72" font-family="'Noto Serif SC','Songti SC',serif" font-size="44" font-weight="600" letter-spacing="18">漢界</text>
+        </svg>
+        <div class="board" id="board"></div>
+      </div>
+    </div>
     {wxacode_block}
     <div class="btns">
-      <button class="primary" onclick="copyToken()">一键复制棋局口令（在象棋X中打开）</button>
-      {web_open_btn}
-      <a class="btn sec" href="https://xiangqix.com">了解 / 下载象棋X</a>
+      <a class="btn primary" href="{web_url}">在网页中打开</a>
+      <button class="sec" onclick="copyToken()">复制棋局口令</button>
     </div>
     <div class="toast" id="toast"></div>
+    <div class="foot">
+      <span>象棋X · app.xiangqix.com</span>
+      <a href="https://xiangqix.com">了解桌面版 →</a>
+    </div>
   </div>
 <script>
 const TOKEN = {token_json};
 const PIECE_MAP = {{K:'帥',A:'仕',B:'相',N:'傌',R:'俥',C:'炮',P:'兵',k:'將',a:'士',b:'象',n:'馬',r:'車',c:'砲',p:'卒'}};
+const GENERIC_TITLES = new Set(['导入 PGN 棋谱','导入PGN棋谱','桌面端导入','自建棋局','分享续拆棋局','本地对局','未命名对局','桌面打谱','新建对局','棋局推演']);
 function decodePayload(tok) {{
   try {{
     const raw = tok.startsWith('XQX1_')
@@ -366,20 +436,46 @@ function decodePayload(tok) {{
     return JSON.parse(new TextDecoder().decode(bytes));
   }} catch {{ return null; }}
 }}
-function renderFen(fen) {{
+function parseFenGrid(fen) {{
   const rows = (fen || 'rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR').split(' ')[0].split('/');
+  const grid = Array.from({{ length: 10 }}, () => Array(9).fill(''));
+  for (let r = 0; r < 10; r++) {{
+    let c = 0;
+    for (const ch of (rows[r] || '9')) {{
+      if (ch >= '1' && ch <= '9') c += Number(ch);
+      else if (PIECE_MAP[ch] && c < 9) grid[r][c++] = ch;
+    }}
+  }}
+  return grid;
+}}
+function renderBoard(payload) {{
+  const grid = parseFenGrid(payload && (payload.f || payload.bf));
+  if (payload && Array.isArray(payload.m) && payload.m.length > 0) {{
+    const limit = typeof payload.p === 'number' ? Math.max(0, Math.min(payload.m.length, payload.p)) : payload.m.length;
+    for (let i = 0; i < limit; i++) {{
+      const mv = payload.m[i];
+      if (Array.isArray(mv) && mv.length >= 4) {{
+        const [fr, fc, tr, tc] = mv;
+        if (fr >= 0 && fr < 10 && fc >= 0 && fc < 9 && tr >= 0 && tr < 10 && tc >= 0 && tc < 9) {{
+          grid[tr][tc] = grid[fr][fc];
+          grid[fr][fc] = '';
+        }}
+      }}
+    }}
+  }}
+  const flipped = Boolean(payload && payload.fl === 1);
   const el = document.getElementById('board');
   let html = '';
-  for (let r = 0; r < 10; r++) {{
-    const row = rows[r] || '9';
-    for (const ch of row) {{
-      if (ch >= '1' && ch <= '9') {{
-        for (let k = 0; k < Number(ch); k++) html += '<div class="cell"></div>';
+  for (let dr = 0; dr < 10; dr++) {{
+    for (let dc = 0; dc < 9; dc++) {{
+      const r = flipped ? 9 - dr : dr;
+      const c = flipped ? 8 - dc : dc;
+      const ch = grid[r][c];
+      if (!ch) {{
+        html += '<div class="cell"></div>';
       }} else {{
-        const label = PIECE_MAP[ch];
-        if (!label) continue;
         const cls = ch === ch.toUpperCase() ? 'red' : 'blk';
-        html += '<div class="cell ' + cls + '">' + label + '</div>';
+        html += '<div class="cell"><span class="piece ' + cls + '">' + PIECE_MAP[ch] + '</span></div>';
       }}
     }}
   }}
@@ -387,23 +483,32 @@ function renderFen(fen) {{
 }}
 const data = decodePayload(TOKEN);
 if (data) {{
-  const titleText = data.t || data.o || data.e || (data.r && data.b ? (data.r + ' vs ' + data.b) : '');
-  if (titleText) document.getElementById('title').textContent = titleText;
-  renderFen(data.f || data.bf);
+  const cleanTitle = (s) => (typeof s === 'string' && s.trim() && !GENERIC_TITLES.has(s.trim()) ? s.trim() : '');
+  const titleText = cleanTitle(data.t) || cleanTitle(data.o) || cleanTitle(data.e) || (data.r && data.b ? (data.r + ' vs ' + data.b) : '');
+  const ply = typeof data.p === 'number' && data.p > 0 ? data.p : 0;
+  if (titleText) {{
+    document.getElementById('title').textContent = titleText;
+  }} else if (ply > 0) {{
+    document.getElementById('title').textContent = '第 ' + ply + ' 手 · 邀君共参';
+  }}
+  if (ply > 0) {{
+    document.getElementById('sub').textContent = '第 ' + ply + ' 手关键局面 · 纹枰方寸，落子见真章';
+  }}
+  renderBoard(data);
 }} else {{
-  renderFen();
+  renderBoard(null);
 }}
 async function copyToken() {{
   try {{
     await navigator.clipboard.writeText(TOKEN);
-    document.getElementById('toast').textContent = '已复制口令！打开象棋X小程序/App/桌面版即可自动识别入局';
+    document.getElementById('toast').textContent = '已复制口令，打开「象棋X练棋助手」或桌面版即可自动入局';
   }} catch {{
     prompt('请长按复制下方棋局口令：', TOKEN);
   }}
 }}
 </script>
 </body>
-</html>"#
+</html>"##
     );
 
     (
