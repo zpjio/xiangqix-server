@@ -482,6 +482,125 @@ impl WechatClient {
             }
         }
     }
+
+    /// Generate a WeChat Mini Program URL Link (`https://wxaurl.cn/...`) that opens the
+    /// Mini Program directly when tapped in WeChat chats or mobile browsers.
+    /// Max validity enforced by WeChat is 30 days (`expire_type = 1`).
+    pub async fn generate_url_link(
+        &self,
+        path: &str,
+        query: &str,
+        expire_interval_days: u32,
+        store: &dyn EphemeralStore,
+    ) -> Result<String, ApiError> {
+        let (appid, secret) = match (&self.appid, &self.secret) {
+            (Some(a), Some(s)) if !a.is_empty() && !s.is_empty() => (a.as_str(), s.as_str()),
+            _ => {
+                return Err(ApiError::service_unavailable(
+                    "wechat_not_configured",
+                    "WeChat Mini Program credentials are not configured",
+                ));
+            }
+        };
+
+        let page_path = path.trim().trim_start_matches('/');
+        let query_str = query.trim();
+        let days = expire_interval_days.clamp(1, 30);
+
+        for attempt in 0..2 {
+            let access_token = self
+                .get_stable_token(appid, secret, store, attempt > 0)
+                .await?;
+            match self
+                .fetch_url_link(&access_token, page_path, query_str, days)
+                .await
+            {
+                Ok(link) => return Ok(link),
+                Err(RetryOrError::ExpiredToken) if attempt == 0 => {
+                    tracing::warn!("WeChat access_token rejected by generate_urllink, refreshing");
+                    continue;
+                }
+                Err(RetryOrError::ExpiredToken) => {
+                    return Err(ApiError::service_unavailable(
+                        "wechat_upstream_error",
+                        "WeChat access_token remained invalid after refresh",
+                    ));
+                }
+                Err(RetryOrError::Fatal(e)) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn fetch_url_link(
+        &self,
+        access_token: &str,
+        path: &str,
+        query: &str,
+        expire_interval_days: u32,
+    ) -> Result<String, RetryOrError> {
+        let resp = self
+            .http
+            .post("https://api.weixin.qq.com/wxa/generate_urllink")
+            .query(&[("access_token", access_token)])
+            .json(&json!({
+                "path": path,
+                "query": query,
+                "env_version": &self.env_version,
+                "expire_type": 1,
+                "expire_interval": expire_interval_days,
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+                RetryOrError::Fatal(ApiError::service_unavailable(
+                    "wechat_upstream_error",
+                    format!("generate_urllink failed: {e}"),
+                ))
+            })?;
+
+        let bytes = resp.bytes().await.map_err(|e| {
+            RetryOrError::Fatal(ApiError::service_unavailable(
+                "wechat_upstream_error",
+                format!("read generate_urllink body failed: {e}"),
+            ))
+        })?;
+
+        let parsed: UrlLinkResp = serde_json::from_slice(&bytes).map_err(|e| {
+            RetryOrError::Fatal(ApiError::service_unavailable(
+                "wechat_upstream_error",
+                format!("parse generate_urllink JSON failed: {e}"),
+            ))
+        })?;
+
+        if let Some(code) = parsed.errcode.filter(|&c| c != 0) {
+            if matches!(code, 40001 | 40014 | 42001) {
+                return Err(RetryOrError::ExpiredToken);
+            }
+            let msg = parsed.errmsg.unwrap_or_else(|| "unknown error".to_string());
+            return Err(RetryOrError::Fatal(ApiError::service_unavailable(
+                "wechat_urllink_failed",
+                format!("WeChat generate_urllink error ({code}): {msg}"),
+            )));
+        }
+
+        parsed
+            .url_link
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                RetryOrError::Fatal(ApiError::service_unavailable(
+                    "wechat_urllink_failed",
+                    "WeChat returned empty url_link",
+                ))
+            })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UrlLinkResp {
+    errcode: Option<i64>,
+    errmsg: Option<String>,
+    url_link: Option<String>,
 }
 
 enum RetryOrError {
@@ -528,6 +647,10 @@ mod tests {
         assert_eq!(outcome, WechatSubscribeSendOutcome::SkippedDevMode);
         assert!(client
             .send_subscribe_message("", "tmpl_daily_001", None, json!({}), &store)
+            .await
+            .is_err());
+        assert!(client
+            .generate_url_link("pages/index/index", "scene=s_0123456789", 30, &store)
             .await
             .is_err());
     }

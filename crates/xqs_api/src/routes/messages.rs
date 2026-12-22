@@ -258,6 +258,15 @@ pub async fn render_share_landing_page(
         String::new()
     };
 
+    let web_open_btn = if snap.token.starts_with("#share=") {
+        format!(
+            r#"<a class="btn sec" href="https://app.xiangqix.com/{}">在网页版中直接互动续拆</a>"#,
+            snap.token
+        )
+    } else {
+        String::new()
+    };
+
     let html = format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -302,6 +311,7 @@ pub async fn render_share_landing_page(
     {wxacode_block}
     <div class="btns">
       <button class="primary" onclick="copyToken()">一键复制棋局口令（在象棋X中打开）</button>
+      {web_open_btn}
       <a class="btn sec" href="https://xiangqix.com">了解 / 下载象棋X</a>
     </div>
     <div class="toast" id="toast"></div>
@@ -311,7 +321,13 @@ const TOKEN = {token_json};
 const PIECE_MAP = {{K:'帥',A:'仕',B:'相',N:'傌',R:'俥',C:'炮',P:'兵',k:'將',a:'士',b:'象',n:'馬',r:'車',c:'砲',p:'卒'}};
 function decodePayload(tok) {{
   try {{
-    const raw = tok.startsWith('XQX1_') ? tok.slice(5) : tok;
+    const raw = tok.startsWith('XQX1_')
+      ? tok.slice(5)
+      : tok.startsWith('#share=')
+        ? tok.slice(7)
+        : tok.startsWith('share=')
+          ? tok.slice(6)
+          : tok;
     const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
     const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
     const bin = atob(pad);
@@ -341,8 +357,9 @@ function renderFen(fen) {{
 }}
 const data = decodePayload(TOKEN);
 if (data) {{
-  if (data.t) document.getElementById('title').textContent = data.t;
-  renderFen(data.f);
+  const titleText = data.t || data.o || data.e || (data.r && data.b ? (data.r + ' vs ' + data.b) : '');
+  if (titleText) document.getElementById('title').textContent = titleText;
+  renderFen(data.f || data.bf);
 }} else {{
   renderFen();
 }}

@@ -1775,6 +1775,10 @@ pub struct CreateShareSnapshotRequest {
     pub token: String,
     #[serde(default)]
     pub with_wxacode: bool,
+    #[serde(default)]
+    pub with_url_link: bool,
+    #[serde(default)]
+    pub referral_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -1784,6 +1788,8 @@ pub struct CreateShareSnapshotResponse {
     pub scene: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wxacode_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -1793,9 +1799,10 @@ pub struct ShareSnapshotResponse {
     pub token: String,
 }
 
-const MAX_SHARE_TOKEN_BYTES: usize = 12 * 1024;
+const MAX_SHARE_TOKEN_BYTES: usize = 32 * 1024;
 const SHARE_SNAPSHOT_TTL_DAYS: i64 = 90;
 const SHARE_WXACODE_CACHE_SECS: u64 = 24 * 3600;
+const SHARE_URLLINK_TTL_DAYS: u32 = 30;
 const SHARE_WEAPP_LANDING_PAGE: &str = "pages/index/index";
 
 fn derive_share_snapshot_code(token: &str) -> String {
@@ -1808,30 +1815,58 @@ fn derive_share_snapshot_code(token: &str) -> String {
     out
 }
 
+fn normalize_share_snapshot_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SHARE_TOKEN_BYTES {
+        return None;
+    }
+    let is_b64_body = |body: &str| {
+        !body.is_empty()
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    };
+    if let Some(body) = trimmed.strip_prefix("XQX1_") {
+        return is_b64_body(body).then(|| trimmed.to_string());
+    }
+    if let Some(body) = trimmed
+        .strip_prefix("#share=")
+        .or_else(|| trimmed.strip_prefix("share="))
+    {
+        return is_b64_body(body).then(|| format!("#share={body}"));
+    }
+    None
+}
+
+fn sanitize_referral_code(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 pub async fn create_share_snapshot(
     pool: &PgPool,
     wechat: &WechatClient,
     ephemeral: &dyn EphemeralStore,
     req: CreateShareSnapshotRequest,
 ) -> Result<CreateShareSnapshotResponse, ApiError> {
-    let token = req.token.trim();
-    let is_valid_token_body = token
-        .strip_prefix("XQX1_")
-        .map(|body| {
-            !body.is_empty()
-                && body
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
-        })
-        .unwrap_or(false);
-    if !is_valid_token_body || token.len() > MAX_SHARE_TOKEN_BYTES {
+    let Some(token) = normalize_share_snapshot_token(&req.token) else {
         return Err(ApiError::bad_request(
             "invalid_share_token",
             "分享局面口令格式无效或过长",
         ));
-    }
+    };
 
-    let code = derive_share_snapshot_code(token);
+    let code = derive_share_snapshot_code(&token);
     let scene = format!("s_{code}");
     let expires_at = Utc::now() + Duration::days(SHARE_SNAPSHOT_TTL_DAYS);
 
@@ -1844,7 +1879,7 @@ pub async fn create_share_snapshot(
         "#,
     )
     .bind(&code)
-    .bind(token)
+    .bind(&token)
     .bind(expires_at)
     .execute(pool)
     .await?;
@@ -1873,10 +1908,47 @@ pub async fn create_share_snapshot(
         }
     }
 
+    let mut url_link = None;
+    if req.with_url_link {
+        let clean_ref = sanitize_referral_code(req.referral_code.as_deref());
+        let cache_key = match clean_ref.as_deref() {
+            Some(r) => format!("wx:share_urllink:{code}:{r}"),
+            None => format!("wx:share_urllink:{code}"),
+        };
+        if let Ok(Some(cached)) = ephemeral.get(&cache_key).await {
+            if cached.starts_with("https://") {
+                url_link = Some(cached);
+            }
+        }
+        if url_link.is_none() {
+            let query = match clean_ref.as_deref() {
+                Some(r) => format!("scene={scene}&ref={r}"),
+                None => format!("scene={scene}"),
+            };
+            if let Ok(generated) = wechat
+                .generate_url_link(
+                    SHARE_WEAPP_LANDING_PAGE,
+                    &query,
+                    SHARE_URLLINK_TTL_DAYS,
+                    ephemeral,
+                )
+                .await
+            {
+                if generated.starts_with("https://") {
+                    let _ = ephemeral
+                        .set_ex(&cache_key, &generated, SHARE_WXACODE_CACHE_SECS)
+                        .await;
+                    url_link = Some(generated);
+                }
+            }
+        }
+    }
+
     Ok(CreateShareSnapshotResponse {
         code,
         scene,
         wxacode_data_url,
+        url_link,
     })
 }
 
@@ -1912,4 +1984,39 @@ pub async fn get_share_snapshot(
     };
 
     Ok(ShareSnapshotResponse { code, token })
+}
+
+#[cfg(test)]
+mod share_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_share_snapshot_token_accepts_xqx1_and_desktop_hash() {
+        assert_eq!(
+            normalize_share_snapshot_token("XQX1_abc-123_XYZ=").as_deref(),
+            Some("XQX1_abc-123_XYZ=")
+        );
+        assert_eq!(
+            normalize_share_snapshot_token("#share=eyJ2IjoxfQ").as_deref(),
+            Some("#share=eyJ2IjoxfQ")
+        );
+        assert_eq!(
+            normalize_share_snapshot_token("share=eyJ2IjoxfQ").as_deref(),
+            Some("#share=eyJ2IjoxfQ")
+        );
+        assert!(normalize_share_snapshot_token("invalid token!").is_none());
+        assert!(normalize_share_snapshot_token("XQX1_").is_none());
+        assert!(normalize_share_snapshot_token("#share=").is_none());
+    }
+
+    #[test]
+    fn sanitize_referral_code_filters_invalid_chars() {
+        assert_eq!(
+            sanitize_referral_code(Some(" REF-AB12_cd ")).as_deref(),
+            Some("REF-AB12_cd")
+        );
+        assert!(sanitize_referral_code(Some("REF?a=1&b=2")).is_none());
+        assert!(sanitize_referral_code(Some("")).is_none());
+        assert!(sanitize_referral_code(None).is_none());
+    }
 }

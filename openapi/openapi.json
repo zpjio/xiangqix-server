@@ -456,8 +456,17 @@
       },
       "CreateShareSnapshotRequest": {
         "properties": {
+          "referralCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "token": {
             "type": "string"
+          },
+          "withUrlLink": {
+            "type": "boolean"
           },
           "withWxacode": {
             "type": "boolean"
@@ -475,6 +484,12 @@
           },
           "scene": {
             "type": "string"
+          },
+          "urlLink": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "wxacodeDataUrl": {
             "type": [
