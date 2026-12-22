@@ -215,6 +215,8 @@ fn normalize_status(raw: &str) -> Option<&'static str> {
         "pending" => Some("pending"),
         "approved" => Some("approved"),
         "rejected" => Some("rejected"),
+        "reviewed" => Some("reviewed"),
+        "ignored" => Some("ignored"),
         "exported" => Some("exported"),
         "fixed" => Some("fixed"),
         _ => None,
@@ -851,6 +853,9 @@ mod tests {
     fn sanitize_and_normalize_helpers() {
         assert_eq!(normalize_source("link_calibrate"), "link_calibrate");
         assert_eq!(normalize_source("unknown"), "other");
+        assert_eq!(normalize_status("reviewed"), Some("reviewed"));
+        assert_eq!(normalize_status("ignored"), Some("ignored"));
+        assert_eq!(normalize_status("bogus"), None);
         assert_eq!(sanitize_text("  WeChat\n\t ", 20), "WeChat");
     }
 }
