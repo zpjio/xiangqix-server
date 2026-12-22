@@ -1838,7 +1838,7 @@ fn normalize_share_snapshot_token(raw: &str) -> Option<String> {
     None
 }
 
-fn sanitize_referral_code(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_referral_code(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.len() > 32 {
         return None;
@@ -1922,8 +1922,8 @@ pub async fn create_share_snapshot(
         }
         if url_link.is_none() {
             let query = match clean_ref.as_deref() {
-                Some(r) => format!("scene={scene}&ref={r}"),
-                None => format!("scene={scene}"),
+                Some(r) => format!("scene={scene}&src=desktop_share&ref={r}"),
+                None => format!("scene={scene}&src=desktop_share"),
             };
             if let Ok(generated) = wechat
                 .generate_url_link(

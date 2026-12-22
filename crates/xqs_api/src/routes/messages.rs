@@ -206,9 +206,16 @@ pub async fn get_share_snapshot(
 /// Mobile-first server-rendered share landing page (`GET /s/{code}`).
 /// Lets anyone scanning a square QR or tapping a short link view the chessboard immediately,
 /// long-press the WeChat Mini Program sun code, or copy the `XQX1_` command in one tap.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ShareLandingQuery {
+    #[serde(rename = "ref")]
+    pub referral_code: Option<String>,
+}
+
 pub async fn render_share_landing_page(
     State(state): State<AppState>,
     Path(code): Path<String>,
+    Query(query): Query<ShareLandingQuery>,
 ) -> Response {
     let snap = match msg_svc::get_share_snapshot(&state.db, &code).await {
         Ok(s) => s,
@@ -258,11 +265,13 @@ pub async fn render_share_landing_page(
         String::new()
     };
 
+    let clean_ref = msg_svc::sanitize_referral_code(query.referral_code.as_deref());
     let web_open_btn = if snap.token.starts_with("#share=") {
-        format!(
-            r#"<a class="btn sec" href="https://app.xiangqix.com/{}">在网页版中直接互动续拆</a>"#,
-            snap.token
-        )
+        let web_url = match clean_ref.as_deref() {
+            Some(r) => format!("https://app.xiangqix.com/?ref={r}{}", snap.token),
+            None => format!("https://app.xiangqix.com/{}", snap.token),
+        };
+        format!(r#"<a class="btn sec" href="{web_url}">在网页版中直接互动续拆</a>"#)
     } else {
         String::new()
     };
