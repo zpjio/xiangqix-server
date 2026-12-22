@@ -336,8 +336,16 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::vision_feedback::admin_export_vision_feedback),
         )
         .route(
+            "/v1/admin/vision/feedback/notify",
+            post(routes::vision_feedback::admin_notify_vision_feedback),
+        )
+        .route(
             "/v1/admin/vision/feedback/{id}",
             axum::routing::patch(routes::vision_feedback::admin_update_vision_feedback),
+        )
+        .route(
+            "/v1/admin/vision/feedback/{id}/image",
+            get(routes::vision_feedback::admin_get_vision_feedback_image),
         )
         .route("/admin", get(routes::admin_static::admin_ui_index))
         .route("/admin/", get(routes::admin_static::admin_ui_index))

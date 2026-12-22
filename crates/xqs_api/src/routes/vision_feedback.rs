@@ -11,10 +11,13 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
+use xq_sync_proto::{MessageActionType, MessageCategory};
+
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
 use crate::routes::admin::verify_admin_request;
 use crate::services::ai_gateway::shanghai_day_key;
+use crate::services::messages::{insert_direct_message_tx, DirectMessageInsert};
 use crate::state::AppState;
 
 const MAX_IMAGE_DATA_URL_LEN: usize = 2_400_000;
@@ -112,6 +115,31 @@ pub struct AdminUpdateFeedbackRequest {
     pub status: Option<String>,
     pub fixed_in_model_version: Option<String>,
     pub mark_notified: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminNotifyFeedbackRequest {
+    pub model_version: String,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminNotifyFeedbackResponse {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub model_version: String,
+    pub app_name: Option<String>,
+    pub notified_users: usize,
+    pub updated_samples: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,7 +343,7 @@ pub async fn submit_vision_feedback(
     }
 
     let id = Uuid::new_v4();
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO vision_feedback_samples (
             id, user_id, source, app_name, image_sha256, oss_key, image_bytes,
             predicted_fen, corrected_fen, orientation, model_id, confidence_pct,
@@ -324,7 +352,12 @@ pub async fn submit_vision_feedback(
             $1, $2, $3, $4, $5, $6, $7,
             $8, $9, $10, $11, $12,
             $13, $14, $15, 'pending'
-        )",
+        )
+        ON CONFLICT (user_id, image_sha256) DO UPDATE
+        SET corrected_fen = CASE WHEN EXCLUDED.corrected_fen <> '' THEN EXCLUDED.corrected_fen ELSE vision_feedback_samples.corrected_fen END,
+            note = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE vision_feedback_samples.note END,
+            app_name = CASE WHEN EXCLUDED.app_name <> '' THEN EXCLUDED.app_name ELSE vision_feedback_samples.app_name END
+        RETURNING id, oss_key, (xmax <> 0) AS deduplicated",
     )
     .bind(id)
     .bind(auth.user_id)
@@ -341,24 +374,34 @@ pub async fn submit_vision_feedback(
     .bind(&platform)
     .bind(&app_version)
     .bind(&note)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await
     .map_err(|e| {
-        tracing::error!(error = ?e, "insert vision_feedback_samples failed");
-        ApiError::internal("insert vision_feedback_samples failed")
+        tracing::error!(error = ?e, "upsert vision_feedback_samples failed");
+        ApiError::internal("upsert vision_feedback_samples failed")
     })?;
 
-    let _ = state
-        .ephemeral
-        .incr_with_ttl(&rate_key, DAILY_COUNTER_TTL_SEC)
-        .await;
+    let final_id: Uuid = inserted.get("id");
+    let final_oss_key: String = inserted.get("oss_key");
+    let deduplicated: bool = inserted.get("deduplicated");
+
+    if !deduplicated {
+        let _ = state
+            .ephemeral
+            .incr_with_ttl(&rate_key, DAILY_COUNTER_TTL_SEC)
+            .await;
+    }
 
     Ok(Json(SubmitVisionFeedbackResponse {
         ok: true,
-        id,
-        oss_key,
-        deduplicated: false,
-        message: "已收到棋盘样本，将用于后续视觉模型优化，感谢反馈！".to_string(),
+        id: final_id,
+        oss_key: final_oss_key,
+        deduplicated,
+        message: if deduplicated {
+            "已更新该棋盘样本的反馈信息，感谢协助优化识别模型！".to_string()
+        } else {
+            "已收到棋盘样本，将用于后续视觉模型优化，感谢反馈！".to_string()
+        },
     }))
 }
 
@@ -572,6 +615,212 @@ pub async fn admin_export_vision_feedback(
         out,
     )
         .into_response())
+}
+
+fn content_type_for_oss_key(oss_key: &str) -> &'static str {
+    let lower = oss_key.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub async fn admin_get_vision_feedback_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let row = sqlx::query("SELECT oss_key FROM vision_feedback_samples WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "query vision_feedback_samples image failed");
+            ApiError::internal("query vision_feedback_samples image failed")
+        })?
+        .ok_or_else(|| ApiError::not_found("not_found", "未找到该反馈样本"))?;
+
+    let oss_key: String = row.get("oss_key");
+    let content_type = content_type_for_oss_key(&oss_key);
+
+    let bytes = if let Some(oss) = &state.oss {
+        let resp = oss.get_object(&oss_key, None).await.map_err(|e| {
+            tracing::error!(error = ?e, oss_key = %oss_key, "oss get_object failed");
+            ApiError::service_unavailable("oss_error", "读取样本图片失败，请稍后重试")
+        })?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ApiError::not_found("image_not_found", "样本图片文件不存在"));
+        }
+        if !resp.status().is_success() {
+            tracing::error!(status = %resp.status(), oss_key = %oss_key, "oss get_object rejected");
+            return Err(ApiError::service_unavailable(
+                "oss_error",
+                "读取样本图片失败",
+            ));
+        }
+        resp.bytes()
+            .await
+            .map_err(|e| {
+                tracing::error!(error = ?e, oss_key = %oss_key, "read oss image bytes failed");
+                ApiError::service_unavailable("oss_error", "读取样本图片内容失败")
+            })?
+            .to_vec()
+    } else {
+        let local_path = std::path::PathBuf::from("data").join(&oss_key);
+        tokio::fs::read(&local_path).await.map_err(|e| {
+            tracing::warn!(error = ?e, path = ?local_path, "local feedback image missing");
+            ApiError::not_found("image_not_found", "本地样本图片不存在")
+        })?
+    };
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn admin_notify_vision_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminNotifyFeedbackRequest>,
+) -> Result<Json<AdminNotifyFeedbackResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let model_version = sanitize_text(&req.model_version, 64);
+    if model_version.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_model_version",
+            "请提供已发布的模型版本号（如 v2.1）",
+        ));
+    }
+    let app_filter = req
+        .app_name
+        .as_deref()
+        .map(|s| sanitize_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let dry_run = req.dry_run.unwrap_or(false);
+
+    let rows = sqlx::query(
+        "SELECT id, user_id
+         FROM vision_feedback_samples
+         WHERE status = 'fixed'
+           AND notified_at IS NULL
+           AND ($1::TEXT IS NULL OR app_name = $1)
+           AND (fixed_in_model_version IS NULL OR fixed_in_model_version = '' OR fixed_in_model_version = $2)",
+    )
+    .bind(app_filter.as_deref())
+    .bind(&model_version)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = ?e, "query notify vision_feedback_samples failed");
+        ApiError::internal("query notify vision_feedback_samples failed")
+    })?;
+
+    let mut sample_ids: Vec<Uuid> = Vec::with_capacity(rows.len());
+    let mut user_ids: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+    for r in rows {
+        sample_ids.push(r.get("id"));
+        user_ids.insert(r.get("user_id"));
+    }
+
+    if dry_run || sample_ids.is_empty() {
+        return Ok(Json(AdminNotifyFeedbackResponse {
+            ok: true,
+            dry_run,
+            model_version,
+            app_name: app_filter,
+            notified_users: user_ids.len(),
+            updated_samples: sample_ids.len(),
+        }));
+    }
+
+    let title = req
+        .title
+        .as_deref()
+        .map(|s| sanitize_text(s, 120))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("棋盘识别模型已升级至 {model_version}"));
+    let body = req
+        .body
+        .as_deref()
+        .map(|s| sanitize_text(s, 600))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match app_filter.as_deref() {
+            Some(app) => format!(
+                "感谢你此前反馈「{app}」的棋盘识别样本！新版视觉模型 {model_version} 已针对该类棋盘样式完成优化，欢迎在连线设置中更新模型体验。"
+            ),
+            None => format!(
+                "感谢你此前提交的棋盘识别样本！新版视觉模型 {model_version} 已发布并优化了相关棋盘的识别准确率，欢迎在连线设置中更新模型体验。"
+            ),
+        });
+    let dedupe_key = format!(
+        "vision_model_fix:{}:{}",
+        model_version,
+        app_filter.as_deref().unwrap_or("all")
+    );
+
+    let mut tx = state.db.begin().await.map_err(|e| {
+        tracing::error!(error = ?e, "begin notify tx failed");
+        ApiError::internal("begin notify tx failed")
+    })?;
+
+    for uid in &user_ids {
+        insert_direct_message_tx(
+            &mut tx,
+            DirectMessageInsert {
+                user_id: *uid,
+                category: MessageCategory::System,
+                title: &title,
+                body: &body,
+                platforms: &["desktop"],
+                action_type: MessageActionType::None,
+                action_label: None,
+                action_target: None,
+                dedupe_key: Some(&dedupe_key),
+            },
+        )
+        .await?;
+    }
+
+    sqlx::query(
+        "UPDATE vision_feedback_samples
+         SET notified_at = now(),
+             fixed_in_model_version = COALESCE(NULLIF(fixed_in_model_version, ''), $2)
+         WHERE id = ANY($1)",
+    )
+    .bind(&sample_ids)
+    .bind(&model_version)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = ?e, "mark notified vision_feedback_samples failed");
+        ApiError::internal("mark notified vision_feedback_samples failed")
+    })?;
+
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = ?e, "commit notify tx failed");
+        ApiError::internal("commit notify tx failed")
+    })?;
+
+    Ok(Json(AdminNotifyFeedbackResponse {
+        ok: true,
+        dry_run: false,
+        model_version,
+        app_name: app_filter,
+        notified_users: user_ids.len(),
+        updated_samples: sample_ids.len(),
+    }))
 }
 
 #[cfg(test)]
