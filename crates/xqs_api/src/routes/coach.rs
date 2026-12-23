@@ -7,6 +7,7 @@
 //!    and per-user single-flight concurrency lock.
 //! 4. Global daily budget circuit-breaker (`ai_task_routes.daily_budget_fen`) and graceful peak-hour busy fallback.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -386,8 +387,8 @@ pub async fn summarize_game(
     user_prompt.push_str("请给出简明实用的复盘总结。");
 
     let cache_sig = format!(
-        "v1|{}|{}|{}|{}|{}|{}",
-        GAME_SUMMARY_TASK, req.total_moves, result, style, moments_desc, red
+        "v1|{}|{}|{}|{}|{}",
+        GAME_SUMMARY_TASK, req.total_moves, result, style, moments_desc
     );
 
     execute_coach_task(
@@ -409,6 +410,21 @@ struct UpstreamChatReply {
     total_tokens: u32,
 }
 
+static COACH_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_coach_http_client() -> Result<&'static reqwest::Client, (u16, String)> {
+    if let Some(c) = COACH_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(16)
+        .build()
+        .map_err(|e| (0, format!("http_client_error: {e}")))?;
+    Ok(COACH_HTTP_CLIENT.get_or_init(|| built))
+}
+
 async fn call_openai_compatible(
     target: &ResolvedProviderTarget,
     system_prompt: &str,
@@ -416,11 +432,7 @@ async fn call_openai_compatible(
     temperature: f64,
     max_tokens: u32,
 ) -> Result<UpstreamChatReply, (u16, String)> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(target.timeout_sec.clamp(8, 45)))
-        .build()
-        .map_err(|e| (0, format!("http_client_error: {e}")))?;
+    let client = shared_coach_http_client()?;
 
     let url = format!("{}/chat/completions", target.base_url.trim_end_matches('/'));
     let body = json!({
@@ -436,6 +448,7 @@ async fn call_openai_compatible(
 
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(target.timeout_sec.clamp(8, 45)))
         .bearer_auth(&target.api_key)
         .json(&body)
         .send()
