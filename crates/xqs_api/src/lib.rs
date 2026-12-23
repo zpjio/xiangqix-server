@@ -317,6 +317,27 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/vision/board-to-fen",
             post(routes::vision::board_to_fen).layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
+        .route("/v1/ai/coach/quota", get(routes::coach::get_coach_quota))
+        .route(
+            "/api/v1/ai/coach/quota",
+            get(routes::coach::get_coach_quota),
+        )
+        .route(
+            "/v1/ai/coach/explain",
+            post(routes::coach::explain_position).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/ai/coach/explain",
+            post(routes::coach::explain_position).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/v1/ai/coach/summary",
+            post(routes::coach::summarize_game).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/v1/ai/coach/summary",
+            post(routes::coach::summarize_game).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/v1/vision/feedback",
             post(routes::vision_feedback::submit_vision_feedback)

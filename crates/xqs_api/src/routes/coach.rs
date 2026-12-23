@@ -1,0 +1,787 @@
+//! Structured Cloud AI Coach endpoints (`coach_explain` & `game_summary`).
+//!
+//! Security & cost controls:
+//! 1. Structured Xiangqi inputs only (no arbitrary chat-message passthrough); FEN is validated via `parse_fen`.
+//! 2. 7-day Redis result cache keyed by canonicalized position/game signature (0-token cache hits).
+//! 3. Per-user daily quota (`plans.features.ai_coach_daily`), free-tier per-IP daily cap, 5 req/min rate limit,
+//!    and per-user single-flight concurrency lock.
+//! 4. Global daily budget circuit-breaker (`ai_task_routes.daily_budget_fen`) and graceful peak-hour busy fallback.
+
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::extractors::AuthUser;
+use crate::services::ai_gateway::{
+    compute_cost_fen, is_within_daily_budget, record_ai_usage, resolve_task_route,
+    shanghai_day_key, AiUsageRecord, ResolvedProviderTarget,
+};
+use crate::services::entitlements::load_effective_entitlement_pool;
+use crate::state::AppState;
+use crate::xiangqi_validate::parse_fen;
+
+const COACH_EXPLAIN_TASK: &str = "coach_explain";
+const GAME_SUMMARY_TASK: &str = "game_summary";
+const COACH_DAILY_TTL_SEC: u64 = 48 * 3600;
+const COACH_CACHE_TTL_SEC: u64 = 7 * 24 * 3600;
+const COACH_RPM_LIMIT: i64 = 5;
+const COACH_FREE_IP_DAILY_LIMIT: i64 = 10;
+const COACH_INFLIGHT_TTL_SEC: u64 = 45;
+const BUSY_MESSAGE: &str = "当前棋友使用高峰，AI 教练算力排队拥挤，请稍后再试";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachCandidateLine {
+    #[serde(default)]
+    pub moves: String,
+    pub score_cp: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachExplainRequest {
+    pub fen: String,
+    pub move_uci: Option<String>,
+    pub move_label: Option<String>,
+    pub score_cp: Option<i32>,
+    #[serde(default)]
+    pub best_lines: Vec<CoachCandidateLine>,
+    /// "concise" | "teaching" | "commentary"
+    pub style: Option<String>,
+    pub turn_number: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachKeyMoment {
+    pub move_number: u32,
+    pub side: String,
+    pub played: String,
+    pub best: Option<String>,
+    pub eval_swing_cp: Option<i32>,
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachSummaryRequest {
+    pub red_player: Option<String>,
+    pub black_player: Option<String>,
+    pub result: Option<String>,
+    pub total_moves: u32,
+    pub red_accuracy: Option<f64>,
+    pub black_accuracy: Option<f64>,
+    #[serde(default)]
+    pub key_moments: Vec<CoachKeyMoment>,
+    /// "concise" | "teaching" | "commentary"
+    pub style: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachQuotaResponse {
+    pub ok: bool,
+    pub plan_code: String,
+    pub enabled: bool,
+    pub daily_limit: u32,
+    pub used_today: u32,
+    pub remaining_today: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachReplyResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_today: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_limit: Option<u32>,
+}
+
+fn coach_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let msg = message.into();
+    (
+        status,
+        Json(CoachReplyResponse {
+            ok: false,
+            code: Some(code.to_string()),
+            content: None,
+            cached: None,
+            model: None,
+            message: Some(msg),
+            used_today: None,
+            daily_limit: None,
+        }),
+    )
+        .into_response()
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim) {
+            if !first.is_empty() {
+                return first.to_string();
+            }
+        }
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = xri.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn normalize_style(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("teaching") {
+        "concise" => "concise",
+        "commentary" => "commentary",
+        _ => "teaching",
+    }
+}
+
+fn style_instruction(style: &str) -> &'static str {
+    match style {
+        "concise" => "风格要求：极简干练，控制在 120 字以内，直指核心战术与关键着法。",
+        "commentary" => "风格要求：生动流畅的象棋解说口吻，适合口播阅读，控制在 220 字以内。",
+        _ => "风格要求：循循善诱的象棋教练讲解，先点明局势优劣，再讲清关键子力与后续计划，控制在 260 字以内。",
+    }
+}
+
+fn sanitize_short(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub async fn get_coach_quota(State(state): State<AppState>, auth: AuthUser) -> Response {
+    let now = Utc::now();
+    let eff = match load_effective_entitlement_pool(&state.db, auth.user_id, now).await {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::error!(error = ?err, user_id = %auth.user_id, "failed to load entitlements for coach quota");
+            return coach_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "entitlement_error",
+                "读取 AI 教练额度失败，请稍后重试",
+            );
+        }
+    };
+
+    let route = resolve_task_route(&state, COACH_EXPLAIN_TASK).await;
+    let enabled = eff.features.ai_coach
+        && route.enabled
+        && (route.primary.is_some() || route.fallback.is_some());
+    let daily_limit = if eff.features.ai_coach {
+        eff.features.ai_coach_daily
+    } else {
+        0
+    };
+    let day_key = format!("coach:day:{}:{}", auth.user_id, shanghai_day_key(now));
+    let used_today = state
+        .ephemeral
+        .get(&day_key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    (
+        StatusCode::OK,
+        Json(CoachQuotaResponse {
+            ok: true,
+            plan_code: eff.plan_code,
+            enabled,
+            daily_limit,
+            used_today,
+            remaining_today: daily_limit.saturating_sub(used_today),
+        }),
+    )
+        .into_response()
+}
+
+pub async fn explain_position(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Json(req): Json<CoachExplainRequest>,
+) -> Response {
+    let fen = req.fen.trim();
+    if fen.is_empty() || fen.len() > 200 || parse_fen(fen).is_err() {
+        return coach_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_fen",
+            "请提供合法的中国象棋局面 FEN",
+        );
+    }
+
+    let style = normalize_style(req.style.as_deref());
+    let move_uci = req
+        .move_uci
+        .as_deref()
+        .map(|s| sanitize_short(s, 16))
+        .filter(|s| !s.is_empty());
+    let move_label = req
+        .move_label
+        .as_deref()
+        .map(|s| sanitize_short(s, 32))
+        .filter(|s| !s.is_empty());
+
+    let mut lines_desc = String::new();
+    for (idx, line) in req.best_lines.iter().take(3).enumerate() {
+        let mv = sanitize_short(&line.moves, 80);
+        if mv.is_empty() {
+            continue;
+        }
+        let sc = line
+            .score_cp
+            .map(|v| format!(" (评估 {:+} 分)", v))
+            .unwrap_or_default();
+        lines_desc.push_str(&format!("推荐变例{}: {}{}\n", idx + 1, mv, sc));
+    }
+
+    let system_prompt = format!(
+        "你是一位专业中国象棋特级大师教练。请严格基于给定局面 FEN 与引擎分析给出清晰、准确、无废话的中文讲解，严禁讨论与象棋无关的话题。{}",
+        style_instruction(style)
+    );
+    let mut user_prompt = format!("当前局面 FEN: {fen}\n");
+    if let Some(turn) = req.turn_number {
+        user_prompt.push_str(&format!("当前回合: 第 {turn} 回合\n"));
+    }
+    if let Some(ref ml) = move_label {
+        user_prompt.push_str(&format!("刚走招法: {ml}\n"));
+    } else if let Some(ref mu) = move_uci {
+        user_prompt.push_str(&format!("刚走招法(ICCS): {mu}\n"));
+    }
+    if let Some(sc) = req.score_cp {
+        user_prompt.push_str(&format!("当前局面引擎评分(红方视角): {:+} 分\n", sc));
+    }
+    if !lines_desc.is_empty() {
+        user_prompt.push_str(&lines_desc);
+    }
+    user_prompt.push_str("请直接输出简明中文讲解，不要使用 Markdown 标题。");
+
+    let cache_sig = format!(
+        "v1|{}|{}|{}|{}|{}",
+        COACH_EXPLAIN_TASK,
+        fen,
+        move_uci.as_deref().unwrap_or(""),
+        style,
+        lines_desc
+    );
+
+    execute_coach_task(
+        &state,
+        &headers,
+        auth,
+        COACH_EXPLAIN_TASK,
+        &system_prompt,
+        &user_prompt,
+        &cache_sig,
+    )
+    .await
+}
+
+pub async fn summarize_game(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Json(req): Json<CoachSummaryRequest>,
+) -> Response {
+    if req.total_moves == 0 || req.total_moves > 600 {
+        return coach_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_game_summary",
+            "请提供有效的对局回合数据",
+        );
+    }
+
+    let style = normalize_style(req.style.as_deref());
+    let red = req
+        .red_player
+        .as_deref()
+        .map(|s| sanitize_short(s, 32))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "红方".to_string());
+    let black = req
+        .black_player
+        .as_deref()
+        .map(|s| sanitize_short(s, 32))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "黑方".to_string());
+    let result = req
+        .result
+        .as_deref()
+        .map(|s| sanitize_short(s, 24))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未知".to_string());
+
+    let mut moments_desc = String::new();
+    for m in req.key_moments.iter().take(8) {
+        let side = sanitize_short(&m.side, 8);
+        let played = sanitize_short(&m.played, 24);
+        let best = m
+            .best
+            .as_deref()
+            .map(|s| sanitize_short(s, 24))
+            .unwrap_or_default();
+        let tag = m
+            .tag
+            .as_deref()
+            .map(|s| sanitize_short(s, 16))
+            .unwrap_or_default();
+        let swing = m
+            .eval_swing_cp
+            .map(|v| format!(" 波动{:+}分", v))
+            .unwrap_or_default();
+        moments_desc.push_str(&format!(
+            "- 第{}回合 {}: 实战 {} (推荐 {}){} {}\n",
+            m.move_number, side, played, best, swing, tag
+        ));
+    }
+
+    let system_prompt = format!(
+        "你是一位中国象棋复盘教练。请基于给定的对局统计和关键转折点，输出结构清晰的整局复盘总结（胜负手、主要失误与改进建议），严禁讨论与象棋无关的话题。{}",
+        style_instruction(style)
+    );
+    let mut user_prompt = format!(
+        "对局: {red} vs {black}，结果: {result}，总回合: {}\n",
+        req.total_moves
+    );
+    if let (Some(ra), Some(ba)) = (req.red_accuracy, req.black_accuracy) {
+        user_prompt.push_str(&format!("精准度: 红方 {:.1}% / 黑方 {:.1}%\n", ra, ba));
+    }
+    if !moments_desc.is_empty() {
+        user_prompt.push_str("关键转折点:\n");
+        user_prompt.push_str(&moments_desc);
+    }
+    user_prompt.push_str("请给出简明实用的复盘总结。");
+
+    let cache_sig = format!(
+        "v1|{}|{}|{}|{}|{}|{}",
+        GAME_SUMMARY_TASK, req.total_moves, result, style, moments_desc, red
+    );
+
+    execute_coach_task(
+        &state,
+        &headers,
+        auth,
+        GAME_SUMMARY_TASK,
+        &system_prompt,
+        &user_prompt,
+        &cache_sig,
+    )
+    .await
+}
+
+struct UpstreamChatReply {
+    content: String,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    total_tokens: u32,
+}
+
+async fn call_openai_compatible(
+    target: &ResolvedProviderTarget,
+    system_prompt: &str,
+    user_prompt: &str,
+    temperature: f64,
+    max_tokens: u32,
+) -> Result<UpstreamChatReply, (u16, String)> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(target.timeout_sec.clamp(8, 45)))
+        .build()
+        .map_err(|e| (0, format!("http_client_error: {e}")))?;
+
+    let url = format!("{}/chat/completions", target.base_url.trim_end_matches('/'));
+    let body = json!({
+        "model": target.model_name,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": false,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(&target.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| (0, format!("network_error: {e}")))?;
+
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let err_txt = resp.text().await.unwrap_or_default();
+        return Err((
+            status,
+            format!("http_{status}: {}", sanitize_short(&err_txt, 120)),
+        ));
+    }
+
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| (status, format!("invalid_json: {e}")))?;
+
+    let content = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if content.is_empty() {
+        return Err((status, "empty_content".to_string()));
+    }
+
+    let prompt_tokens = val
+        .pointer("/usage/prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let completion_tokens = val
+        .pointer("/usage/completion_tokens")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let total_tokens = val
+        .pointer("/usage/total_tokens")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(prompt_tokens.saturating_add(completion_tokens));
+
+    Ok(UpstreamChatReply {
+        content,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
+}
+
+async fn execute_coach_task(
+    state: &AppState,
+    headers: &HeaderMap,
+    auth: AuthUser,
+    task_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    cache_sig: &str,
+) -> Response {
+    let route = resolve_task_route(state, task_key).await;
+    let mut targets: Vec<ResolvedProviderTarget> = Vec::new();
+    if let Some(p) = route.primary.clone() {
+        targets.push(p);
+    }
+    if let Some(f) = route.fallback.clone() {
+        targets.push(f);
+    }
+
+    if !route.enabled || targets.is_empty() {
+        return coach_error(StatusCode::SERVICE_UNAVAILABLE, "coach_busy", BUSY_MESSAGE);
+    }
+
+    let now = Utc::now();
+    let eff = match load_effective_entitlement_pool(&state.db, auth.user_id, now).await {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::error!(error = ?err, user_id = %auth.user_id, "failed to load entitlements for coach");
+            return coach_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "entitlement_error",
+                "读取账户 AI 教练额度失败，请稍后重试",
+            );
+        }
+    };
+
+    let daily_limit = if eff.features.ai_coach {
+        eff.features.ai_coach_daily
+    } else {
+        0
+    };
+    let day = shanghai_day_key(now);
+    let user_day_key = format!("coach:day:{}:{}", auth.user_id, day);
+    let used_today = state
+        .ephemeral
+        .get(&user_day_key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    // 1. Check 7-day position/game cache first (0-token instant response)
+    let cache_key = format!(
+        "coach:cache:{}:{}",
+        targets[0].model_name,
+        sha256_hex(cache_sig)
+    );
+    if let Ok(Some(cached_content)) = state.ephemeral.get(&cache_key).await {
+        if !cached_content.trim().is_empty() {
+            record_ai_usage(
+                &state.db,
+                AiUsageRecord {
+                    user_id: Some(auth.user_id),
+                    task_key,
+                    engine_used: "cache",
+                    provider_id: &targets[0].provider_id,
+                    model_name: &targets[0].model_name,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cost_fen: 0.0,
+                    latency_ms: 1,
+                    cache_hit: true,
+                    status: "ok",
+                    error_code: None,
+                },
+            )
+            .await;
+
+            return (
+                StatusCode::OK,
+                Json(CoachReplyResponse {
+                    ok: true,
+                    code: None,
+                    content: Some(cached_content),
+                    cached: Some(true),
+                    model: Some(targets[0].model_name.clone()),
+                    message: None,
+                    used_today: Some(used_today),
+                    daily_limit: Some(daily_limit),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Per-user daily quota check
+    if daily_limit == 0 || used_today >= daily_limit {
+        return coach_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota_exceeded",
+            format!(
+                "今日云端 AI 教练体验次数已用完（{used_today}/{daily_limit}），明日自动重置，或升级 Pro 解锁更多次数"
+            ),
+        );
+    }
+
+    // 3. Free-tier per-IP daily cap (prevents multi-account free-tier farming)
+    let is_free = eff.plan_code == "free";
+    if is_free {
+        let ip = extract_client_ip(headers);
+        let ip_key = format!("coach:free_ip:{}:{}", sha256_hex(&ip), day);
+        let ip_used = state
+            .ephemeral
+            .get(&ip_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if ip_used >= COACH_FREE_IP_DAILY_LIMIT {
+            return coach_error(StatusCode::SERVICE_UNAVAILABLE, "coach_busy", BUSY_MESSAGE);
+        }
+    }
+
+    // 4. Short-window RPM rate limit & per-user single-flight concurrency lock
+    let rpm_key = format!("coach:rpm:{}", auth.user_id);
+    if let Ok(rpm) = state.ephemeral.incr_with_ttl(&rpm_key, 60).await {
+        if rpm > COACH_RPM_LIMIT {
+            return coach_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "提问太快啦，请稍等片刻再继续问教练",
+            );
+        }
+    }
+
+    let inflight_key = format!("coach:inflight:{}", auth.user_id);
+    match state
+        .ephemeral
+        .set_nx_ex(&inflight_key, "1", COACH_INFLIGHT_TTL_SEC)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return coach_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "in_flight",
+                "AI 教练正在为您分析上一手棋，请等待当前讲解完成",
+            );
+        }
+        Err(_) => {}
+    }
+
+    // 5. Global daily budget circuit-breaker -> graceful peak-hour fallback
+    if !is_within_daily_budget(&state.db, task_key, route.daily_budget_fen).await {
+        let _ = state.ephemeral.del(&inflight_key).await;
+        record_ai_usage(
+            &state.db,
+            AiUsageRecord {
+                user_id: Some(auth.user_id),
+                task_key,
+                engine_used: "cloud_llm",
+                provider_id: &targets[0].provider_id,
+                model_name: &targets[0].model_name,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cost_fen: 0.0,
+                latency_ms: 0,
+                cache_hit: false,
+                status: "budget_exceeded",
+                error_code: Some("daily_budget_exceeded"),
+            },
+        )
+        .await;
+        return coach_error(StatusCode::SERVICE_UNAVAILABLE, "coach_busy", BUSY_MESSAGE);
+    }
+
+    // 6. Execute upstream call with automatic primary -> fallback failover
+    let max_tokens = route.max_tokens.clamp(128, 1200);
+    for target in &targets {
+        let started = Instant::now();
+        let res = call_openai_compatible(
+            target,
+            system_prompt,
+            user_prompt,
+            route.temperature,
+            max_tokens,
+        )
+        .await;
+        let latency_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+
+        match res {
+            Ok(reply) => {
+                let _ = state.ephemeral.del(&inflight_key).await;
+                let cost_fen = compute_cost_fen(
+                    reply.prompt_tokens,
+                    reply.completion_tokens,
+                    route.input_price_per_1m_fen,
+                    route.output_price_per_1m_fen,
+                );
+                record_ai_usage(
+                    &state.db,
+                    AiUsageRecord {
+                        user_id: Some(auth.user_id),
+                        task_key,
+                        engine_used: "cloud_llm",
+                        provider_id: &target.provider_id,
+                        model_name: &target.model_name,
+                        prompt_tokens: reply.prompt_tokens,
+                        completion_tokens: reply.completion_tokens,
+                        total_tokens: reply.total_tokens,
+                        cost_fen,
+                        latency_ms,
+                        cache_hit: false,
+                        status: "ok",
+                        error_code: None,
+                    },
+                )
+                .await;
+
+                let next_used = state
+                    .ephemeral
+                    .incr_with_ttl(&user_day_key, COACH_DAILY_TTL_SEC)
+                    .await
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(used_today.saturating_add(1));
+
+                if is_free {
+                    let ip = extract_client_ip(headers);
+                    let ip_key = format!("coach:free_ip:{}:{}", sha256_hex(&ip), day);
+                    let _ = state
+                        .ephemeral
+                        .incr_with_ttl(&ip_key, COACH_DAILY_TTL_SEC)
+                        .await;
+                }
+
+                let _ = state
+                    .ephemeral
+                    .set_ex(&cache_key, &reply.content, COACH_CACHE_TTL_SEC)
+                    .await;
+
+                return (
+                    StatusCode::OK,
+                    Json(CoachReplyResponse {
+                        ok: true,
+                        code: None,
+                        content: Some(reply.content),
+                        cached: Some(false),
+                        model: Some(target.model_name.clone()),
+                        message: None,
+                        used_today: Some(next_used),
+                        daily_limit: Some(daily_limit),
+                    }),
+                )
+                    .into_response();
+            }
+            Err((http_status, err_detail)) => {
+                tracing::warn!(
+                    task = task_key,
+                    provider = %target.provider_id,
+                    model = %target.model_name,
+                    http_status,
+                    error = %err_detail,
+                    "cloud ai coach upstream failed"
+                );
+                record_ai_usage(
+                    &state.db,
+                    AiUsageRecord {
+                        user_id: Some(auth.user_id),
+                        task_key,
+                        engine_used: "cloud_llm",
+                        provider_id: &target.provider_id,
+                        model_name: &target.model_name,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        cost_fen: 0.0,
+                        latency_ms,
+                        cache_hit: false,
+                        status: "error",
+                        error_code: Some(&err_detail),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    let _ = state.ephemeral.del(&inflight_key).await;
+    coach_error(StatusCode::SERVICE_UNAVAILABLE, "coach_busy", BUSY_MESSAGE)
+}
