@@ -4,9 +4,10 @@ use chrono::Utc;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 use xq_sync_proto::{
-    canonical_json, resolve, validate_entity_id, Decision, EntityType, MutationOp, MutationResult,
-    MutationStatus, PullMode, PullResponse, PushRequest, PushResponse, ResolveContext, StoredState,
-    SyncRecord, DEFAULT_PULL_LIMIT, MAX_MUTATIONS_PER_PUSH, MAX_PULL_LIMIT, PROTOCOL_VERSION,
+    canonical_json, resolve, validate_entity_id, Decision, EntityType, Mutation, MutationOp,
+    MutationResult, MutationStatus, PullMode, PullResponse, PushRequest, PushResponse,
+    ResolveContext, StoredState, SyncRecord, DEFAULT_PULL_LIMIT, MAX_MUTATIONS_PER_PUSH,
+    MAX_PULL_LIMIT, PROTOCOL_VERSION,
 };
 
 use crate::error::ApiError;
@@ -69,6 +70,26 @@ pub async fn push_mutations(
                 results.push(prev_res);
                 continue;
             }
+        }
+
+        // 1b. Do not duplicate shared cloud content packs / built-in catalog items into per-user sync_records.
+        // Return Superseded(server_version=0, record=None) so legacy clients clear their local dirty flag
+        // without triggering retry loops or consuming per-user game quota.
+        if is_system_content_pack_mutation(mutation) {
+            results.push(MutationResult {
+                mutation_id: mutation.mutation_id,
+                entity_type: mutation.entity_type,
+                entity_id: mutation.entity_id.clone(),
+                status: MutationStatus::Superseded,
+                server_version: Some(0),
+                record: None,
+                conflict_record: None,
+                existing_entity_id: None,
+                dropped_fields: Vec::new(),
+                error_code: None,
+                error_detail: None,
+            });
+            continue;
         }
 
         // 2. Load current server state for (user_id, entity_type, entity_id).
@@ -421,6 +442,28 @@ pub async fn get_record(
         .ok_or_else(|| ApiError::not_found("record_not_found", "sync record not found"))
 }
 
+/// Returns true when a client attempts to upsert a system-managed cloud content pack
+/// folder (`pack:*`) or read-only catalog game (`ext.origin` in `cloud_pack` / `builtin`).
+/// Shared catalog content lives once in `content_packs` / `content_pack_games` and must
+/// not be copied per user into `sync_records`.
+pub(crate) fn is_system_content_pack_mutation(mutation: &Mutation) -> bool {
+    if mutation.op != MutationOp::Upsert {
+        return false;
+    }
+    match mutation.entity_type {
+        EntityType::Folder => mutation.entity_id.trim().starts_with("pack:"),
+        EntityType::Game => mutation
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("ext"))
+            .and_then(|e| e.get("origin"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|origin| matches!(origin, "cloud_pack" | "builtin")),
+        _ => false,
+    }
+}
+
 /// Strips heavy `pgn`, `review`, and `ext` fields from a game payload for WeChat Mini Program `summary` pull.
 pub fn summarize_game_payload(payload: serde_json::Value) -> serde_json::Value {
     let Some(mut obj) = payload.as_object().cloned() else {
@@ -674,5 +717,70 @@ mod tests {
         assert_eq!(summary["hasReview"], json!(true));
         assert_eq!(summary["title"], json!("中炮"));
         assert_eq!(summary["pinned"], json!(true));
+    }
+
+    #[test]
+    fn system_content_pack_mutations_are_detected() {
+        let pack_folder_upsert = Mutation {
+            mutation_id: Uuid::new_v4(),
+            entity_type: EntityType::Folder,
+            entity_id: "pack:ancient-vol1".into(),
+            base_version: 0,
+            op: MutationOp::Upsert,
+            client_updated_at: 1_700_000_000_000,
+            payload: Some(json!({ "name": "云谱 · 古谱精编", "createdAt": 1_700_000_000_000_i64 })),
+        };
+        assert!(is_system_content_pack_mutation(&pack_folder_upsert));
+
+        let pack_folder_delete = Mutation {
+            op: MutationOp::Delete,
+            payload: None,
+            ..pack_folder_upsert.clone()
+        };
+        assert!(!is_system_content_pack_mutation(&pack_folder_delete));
+
+        let user_folder_upsert = Mutation {
+            entity_id: "user-folder-1".into(),
+            ..pack_folder_upsert
+        };
+        assert!(!is_system_content_pack_mutation(&user_folder_upsert));
+
+        let cloud_pack_game = Mutation {
+            mutation_id: Uuid::new_v4(),
+            entity_type: EntityType::Game,
+            entity_id: "game-1".into(),
+            base_version: 0,
+            op: MutationOp::Upsert,
+            client_updated_at: 1_700_000_000_000,
+            payload: Some(json!({
+                "pgn": "1. h2e2 *",
+                "fingerprint": "0123456789abcdef0123456789abcdef",
+                "source": "library",
+                "ext": { "origin": "cloud_pack" }
+            })),
+        };
+        assert!(is_system_content_pack_mutation(&cloud_pack_game));
+
+        let builtin_game = Mutation {
+            payload: Some(json!({
+                "pgn": "1. h2e2 *",
+                "fingerprint": "0123456789abcdef0123456789abcdef",
+                "source": "library",
+                "ext": { "origin": "builtin" }
+            })),
+            ..cloud_pack_game.clone()
+        };
+        assert!(is_system_content_pack_mutation(&builtin_game));
+
+        let user_game = Mutation {
+            payload: Some(json!({
+                "pgn": "1. h2e2 *",
+                "fingerprint": "0123456789abcdef0123456789abcdef",
+                "source": "library",
+                "ext": { "origin": "user" }
+            })),
+            ..cloud_pack_game
+        };
+        assert!(!is_system_content_pack_mutation(&user_game));
     }
 }
