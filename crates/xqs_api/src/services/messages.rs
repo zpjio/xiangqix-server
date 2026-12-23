@@ -157,33 +157,73 @@ pub async fn notify_membership_activated(
     .await;
 }
 
-/// Sends a calm, zero-pressure welcome message when a new user receives their welcome Pro trial.
-pub async fn notify_welcome_trial(pool: &PgPool, user_id: Uuid, ends_at: DateTime<Utc>, days: u32) {
+/// Sends calm, platform-tailored welcome messages when a new user receives their welcome Pro trial:
+/// - `weapp`: strictly compliant (no external download URLs); gently reminds unbound users they can
+///   bind an email in Account Security as a backup login / cross-device recovery option.
+/// - `h5`: includes the official desktop download link (`https://www.xiangqix.com`) plus email-bind
+///   hint when unbound.
+/// - `desktop`: concise trial welcome without redundant desktop download prompt.
+pub async fn notify_welcome_trial(
+    pool: &PgPool,
+    user_id: Uuid,
+    ends_at: DateTime<Utc>,
+    days: u32,
+    has_bound_email: bool,
+) {
     let utc8_date = (ends_at + Duration::hours(8)).format("%Y-%m-%d");
     let title = format!("欢迎加入象棋X · 已为您准备 {days} 天 Pro 体验");
-    let body = format!(
-        "本地棋盘、引擎分析与棋谱库永久免费使用。为了方便您体验多端云同步、AI 教练深度讲棋与专业谱库，已为您静默开启 {days} 天 Pro 体验（至 {utc8_date}）。到期后将自动恢复免费账号，绝不自动扣费，祝您弈棋愉快。"
+    let base_body = format!(
+        "本地棋盘、引擎分析与棋谱库永久免费使用。为了方便您体验多端云同步、AI 教练深度讲棋与专业谱库，已为您静默开启 {days} 天 Pro 体验（至 {utc8_date}），到期后自动恢复免费账号，绝不自动扣费。"
     );
+
+    let weapp_body = if has_bound_email {
+        format!("{base_body}祝您弈棋愉快。")
+    } else {
+        format!(
+            "{base_body}如需多端找回或备用登录，可在「我的 → 账号安全」绑定常用邮箱，也可在电脑端直接微信扫码共用本账号与权益。"
+        )
+    };
+
+    let h5_body = if has_bound_email {
+        format!(
+            "{base_body}在电脑端访问 https://www.xiangqix.com 可下载象棋X桌面版，同账号共享云端棋谱与会员权益。"
+        )
+    } else {
+        format!(
+            "{base_body}在电脑端访问 https://www.xiangqix.com 可下载象棋X桌面版；也建议在「我的 → 账号安全」绑定常用邮箱，方便跨端同步与找回。"
+        )
+    };
+
+    let desktop_body = format!("{base_body}祝您弈棋愉快。");
 
     let Ok(mut conn) = pool.acquire().await else {
         return;
     };
-    let dedupe = format!("welcome_trial:{user_id}");
-    let _ = insert_direct_message_tx(
-        &mut conn,
-        DirectMessageInsert {
-            user_id,
-            category: MessageCategory::System,
-            title: &title,
-            body: &body,
-            platforms: &["desktop", "h5", "weapp"],
-            action_type: MessageActionType::None,
-            action_label: None,
-            action_target: None,
-            dedupe_key: Some(&dedupe),
-        },
-    )
-    .await;
+
+    let variants: [(&str, &str, &[&str]); 3] = [
+        ("weapp", &weapp_body, &["weapp"]),
+        ("h5", &h5_body, &["h5"]),
+        ("desktop", &desktop_body, &["desktop"]),
+    ];
+
+    for (tag, body, platforms) in variants {
+        let dedupe = format!("welcome_trial:{tag}:{user_id}");
+        let _ = insert_direct_message_tx(
+            &mut conn,
+            DirectMessageInsert {
+                user_id,
+                category: MessageCategory::System,
+                title: &title,
+                body,
+                platforms,
+                action_type: MessageActionType::None,
+                action_label: None,
+                action_target: None,
+                dedupe_key: Some(&dedupe),
+            },
+        )
+        .await;
+    }
 }
 
 /// Sends a transparent inbox notification when a refunded order revokes its granted entitlement.
@@ -1571,7 +1611,8 @@ pub async fn run_daily_train_reminders(
     .await?;
 
     let now = Utc::now();
-    let Some(payload) = build_weapp_subscribe_payload(
+    let now_ms = now.timestamp_millis();
+    let Some(fallback_payload) = build_weapp_subscribe_payload(
         &sub_cfg.daily_train,
         "今日残局与错题巩固",
         "每天练 3 题，棋力稳步提升",
@@ -1584,18 +1625,60 @@ pub async fn run_daily_train_reminders(
         });
     };
 
+    let pending_mistakes_by_user: std::collections::HashMap<Uuid, i64> = if user_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            r#"
+            SELECT user_id, COUNT(*)::bigint
+            FROM sync_records
+            WHERE user_id = ANY($1)
+              AND entity_type = 'mistake_card'
+              AND deleted = false
+              AND (
+                COALESCE(payload->'review'->>'mastered', 'false') <> 'true'
+                OR (
+                  (payload->'review'->>'nextReviewAt') ~ '^[0-9]+$'
+                  AND (payload->'review'->>'nextReviewAt')::bigint <= $2
+                )
+              )
+            GROUP BY user_id
+            "#,
+        )
+        .bind(&user_ids)
+        .bind(now_ms)
+        .fetch_all(pool)
+        .await?;
+        rows.into_iter().collect()
+    };
+
     let mut sent_messages: u32 = 0;
     let mut failed: u32 = 0;
 
     for user_id in &user_ids {
+        let pending_mistakes = pending_mistakes_by_user.get(user_id).copied().unwrap_or(0);
+        let (page, payload) = if pending_mistakes > 0 {
+            let title = format!("你有 {} 处实战漏着待巩固", pending_mistakes);
+            let mistake_payload = build_weapp_subscribe_payload(
+                &sub_cfg.daily_train,
+                &title,
+                "3 分钟复盘上次失着，下次不再走漏",
+                Some(now),
+            )
+            .unwrap_or_else(|| fallback_payload.clone());
+            (Some("pages/index/index?shortcut=mistakes"), mistake_payload)
+        } else {
+            (Some("pages/index/index"), fallback_payload.clone())
+        };
+
         match send_weapp_subscribe_for_user(
             pool,
             wechat,
             ephemeral,
             *user_id,
             "daily_train",
-            Some("pages/index/index"),
-            payload.clone(),
+            page,
+            payload,
         )
         .await
         {

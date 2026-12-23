@@ -838,6 +838,7 @@ pub async fn weapp_login(
             user_id,
             ends_at,
             state.config.welcome_trial_days,
+            false,
         )
         .await;
     }
@@ -1175,6 +1176,7 @@ pub async fn confirm_qr_ticket(
                     uid,
                     ends_at,
                     state.config.welcome_trial_days,
+                    false,
                 )
                 .await;
             }
@@ -1659,8 +1661,22 @@ pub async fn email_verify(
             user_id,
             ends_at,
             state.config.welcome_trial_days,
+            true,
         )
         .await;
+    }
+    if is_new_user {
+        let email_sender = state.email.clone();
+        let target_email = email.clone();
+        let trial_days = state.config.welcome_trial_days;
+        tokio::spawn(async move {
+            if let Err(err) = email_sender
+                .send_welcome_desktop_guide(&target_email, trial_ends_at, trial_days)
+                .await
+            {
+                tracing::warn!(error = ?err, "welcome desktop guide email failed on email register");
+            }
+        });
     }
 
     Ok(auth)
@@ -1699,7 +1715,7 @@ pub async fn bind_email(
 
     // Serialize concurrent binds/rebinds for this account: lock its current
     // email identity row first, so a second rebind sees the committed result.
-    let _: Option<Uuid> = sqlx::query_scalar(
+    let previous_email: Option<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM identities WHERE user_id = $1 AND provider = 'email' LIMIT 1 FOR UPDATE",
     )
     .bind(user_id)
@@ -1746,7 +1762,39 @@ pub async fn bind_email(
         }
     }
 
+    let is_first_email_bind = previous_email.is_none() && bound_user.is_none();
     tx.commit().await?;
+
+    if is_first_email_bind {
+        let active_trial_ends_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT ends_at
+            FROM entitlements
+            WHERE user_id = $1
+              AND source_ref = 'welcome_trial'
+              AND ends_at > now()
+            ORDER BY ends_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let email_sender = state.email.clone();
+        let target_email = email.clone();
+        let trial_days = state.config.welcome_trial_days;
+        tokio::spawn(async move {
+            if let Err(err) = email_sender
+                .send_welcome_desktop_guide(&target_email, active_trial_ends_at, trial_days)
+                .await
+            {
+                tracing::warn!(error = ?err, "welcome desktop guide email failed on first email bind");
+            }
+        });
+    }
+
     load_user_profile_pool(&state.db, user_id).await
 }
 
