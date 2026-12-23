@@ -50,44 +50,92 @@ async fn main() {
     .expect("serve HTTP server");
 }
 
-/// Periodically prunes expired idempotency logs and old revoked/expired sessions
-/// so `sync_mutation_log` and `sessions` do not grow unbounded over time.
+async fn run_housekeeping_query(pool: &PgPool, label: &str, sql: &str) -> u64 {
+    match sqlx::query(sql).execute(pool).await {
+        Ok(res) => res.rows_affected(),
+        Err(err) => {
+            tracing::warn!(task = label, error = %err, "storage housekeeping step failed");
+            0
+        }
+    }
+}
+
+/// Periodically prunes expired logs/sessions/snapshots and marks abandoned pending orders expired
+/// so high-churn tables do not grow unbounded over time.
 fn spawn_storage_housekeeping(pool: PgPool) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
         loop {
             interval.tick().await;
-            let mut_res = sqlx::query(
+
+            let pruned_mutation_logs = run_housekeeping_query(
+                &pool,
+                "sync_mutation_log",
                 "DELETE FROM sync_mutation_log WHERE created_at < now() - interval '7 days'",
             )
-            .execute(&pool)
             .await;
 
-            let sess_res = sqlx::query(
+            let pruned_sessions = run_housekeeping_query(
+                &pool,
+                "sessions",
                 "DELETE FROM sessions WHERE (revoked_at IS NOT NULL AND revoked_at < now() - interval '30 days') OR expires_at < now() - interval '30 days'",
             )
-            .execute(&pool)
             .await;
 
-            match (mut_res, sess_res) {
-                (Ok(m), Ok(s)) => {
-                    if m.rows_affected() > 0 || s.rows_affected() > 0 {
-                        tracing::info!(
-                            pruned_mutation_logs = m.rows_affected(),
-                            pruned_sessions = s.rows_affected(),
-                            "storage housekeeping pruned expired records"
-                        );
-                    }
-                }
-                (m, s) => {
-                    if let Err(err) = m {
-                        tracing::warn!(error = %err, "housekeeping failed to prune sync_mutation_log");
-                    }
-                    if let Err(err) = s {
-                        tracing::warn!(error = %err, "housekeeping failed to prune sessions");
-                    }
-                }
+            let pruned_share_snapshots = run_housekeeping_query(
+                &pool,
+                "share_snapshots",
+                "DELETE FROM share_snapshots WHERE expires_at < now()",
+            )
+            .await;
+
+            let expired_pending_orders = run_housekeeping_query(
+                &pool,
+                "billing_orders_expire",
+                "UPDATE billing_orders SET status = 'expired', updated_at = now() WHERE status = 'pending' AND expires_at < now()",
+            )
+            .await;
+
+            let pruned_audit_logs = run_housekeeping_query(
+                &pool,
+                "audit_log",
+                "DELETE FROM audit_log WHERE created_at < now() - interval '180 days'",
+            )
+            .await;
+
+            let pruned_ai_usage_logs = run_housekeeping_query(
+                &pool,
+                "ai_usage_logs",
+                "DELETE FROM ai_usage_logs WHERE created_at < now() - interval '180 days'",
+            )
+            .await;
+
+            let pruned_download_events = run_housekeeping_query(
+                &pool,
+                "download_events",
+                "DELETE FROM download_events WHERE created_at < now() - interval '400 days'",
+            )
+            .await;
+
+            if pruned_mutation_logs > 0
+                || pruned_sessions > 0
+                || pruned_share_snapshots > 0
+                || expired_pending_orders > 0
+                || pruned_audit_logs > 0
+                || pruned_ai_usage_logs > 0
+                || pruned_download_events > 0
+            {
+                tracing::info!(
+                    pruned_mutation_logs,
+                    pruned_sessions,
+                    pruned_share_snapshots,
+                    expired_pending_orders,
+                    pruned_audit_logs,
+                    pruned_ai_usage_logs,
+                    pruned_download_events,
+                    "storage housekeeping completed"
+                );
             }
         }
     });
