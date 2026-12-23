@@ -268,10 +268,6 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::messages::create_desktop_handoff),
         )
         .route(
-            "/v1/share/events",
-            post(routes::messages::record_share_event),
-        )
-        .route(
             "/v1/share/snapshots",
             post(routes::messages::create_share_snapshot),
         )
@@ -494,10 +490,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/admin/messages/weapp-subscriptions/stats",
             get(routes::admin::admin_weapp_subscription_stats),
-        )
-        .route(
-            "/v1/admin/share-funnel",
-            get(routes::admin::admin_share_funnel_stats),
         )
         .route(
             "/v1/admin/messages/campaigns/{campaign_id}",
