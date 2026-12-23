@@ -19,8 +19,8 @@ pub struct Claims {
     pub exp: i64,
 }
 
-/// Default TTL for Ed25519-signed desktop entitlement leases (12 hours).
-pub const ENTITLEMENT_LEASE_TTL_SEC: i64 = 43_200;
+/// Default TTL for Ed25519-signed desktop entitlement leases (72 hours / 3 days).
+pub const ENTITLEMENT_LEASE_TTL_SEC: i64 = 259_200;
 
 /// Signed entitlement lease payload verified offline/online by the desktop client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +105,7 @@ impl JwtKeys {
             sub: user_id,
             sid: session_id,
             iat: now_sec,
-            exp: now_sec.saturating_add(i64::try_from(self.access_ttl_sec).unwrap_or(900)),
+            exp: now_sec.saturating_add(i64::try_from(self.access_ttl_sec).unwrap_or(3600)),
         };
 
         let header_b64 = URL_SAFE_NO_PAD
