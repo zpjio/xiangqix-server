@@ -3669,3 +3669,169 @@ pub async fn admin_weapp_subscription_stats(
     let stats = crate::services::messages::get_weapp_subscription_stats(&state.db).await?;
     Ok(Json(stats))
 }
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminShareFunnelQuery {
+    pub days: Option<i64>,
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFunnelSourceRow {
+    pub src: String,
+    pub outbound: i64,
+    pub inbound: i64,
+    pub conversion_rate: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFunnelChannelRow {
+    pub channel: String,
+    pub direction: String,
+    pub hits: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareFunnelDailyRow {
+    pub day: String,
+    pub outbound: i64,
+    pub inbound: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminShareFunnelStatsResponse {
+    pub days: i64,
+    pub total_outbound: i64,
+    pub total_inbound: i64,
+    pub conversion_rate: f64,
+    pub by_source: Vec<ShareFunnelSourceRow>,
+    pub by_channel: Vec<ShareFunnelChannelRow>,
+    pub daily: Vec<ShareFunnelDailyRow>,
+}
+
+fn calc_funnel_rate(inbound: i64, outbound: i64) -> f64 {
+    if outbound <= 0 {
+        0.0
+    } else {
+        ((inbound as f64 / outbound as f64) * 1000.0).round() / 10.0
+    }
+}
+
+/// Admin Console endpoint (`GET /v1/admin/share-funnel?days=30&platform=weapp`) returning
+/// daily aggregated share outbound/inbound conversion stats.
+pub async fn admin_share_funnel_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminShareFunnelQuery>,
+) -> Result<Json<AdminShareFunnelStatsResponse>, ApiError> {
+    let _ip = verify_admin_request(&state, &headers).await?;
+    let days = query.days.unwrap_or(30).clamp(1, 365);
+    let since_day = (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive()
+        - chrono::Duration::days(days - 1);
+    let platform_filter = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| *p == "weapp" || *p == "h5");
+
+    let src_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT
+            src,
+            COALESCE(SUM(CASE WHEN direction = 'outbound' THEN hits ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN direction = 'inbound' THEN hits ELSE 0 END), 0)::bigint
+        FROM share_funnel_daily
+        WHERE day >= $1
+          AND ($2::text IS NULL OR platform = $2)
+        GROUP BY src
+        ORDER BY (COALESCE(SUM(CASE WHEN direction = 'outbound' THEN hits ELSE 0 END), 0)
+                + COALESCE(SUM(CASE WHEN direction = 'inbound' THEN hits ELSE 0 END), 0)) DESC
+        "#,
+    )
+    .bind(since_day)
+    .bind(platform_filter)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut total_outbound: i64 = 0;
+    let mut total_inbound: i64 = 0;
+    let by_source: Vec<ShareFunnelSourceRow> = src_rows
+        .into_iter()
+        .map(|(src, outbound, inbound)| {
+            total_outbound += outbound;
+            total_inbound += inbound;
+            ShareFunnelSourceRow {
+                src,
+                outbound,
+                inbound,
+                conversion_rate: calc_funnel_rate(inbound, outbound),
+            }
+        })
+        .collect();
+
+    let ch_rows: Vec<(String, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT channel, direction, COALESCE(SUM(hits), 0)::bigint
+        FROM share_funnel_daily
+        WHERE day >= $1
+          AND ($2::text IS NULL OR platform = $2)
+        GROUP BY channel, direction
+        ORDER BY SUM(hits) DESC
+        "#,
+    )
+    .bind(since_day)
+    .bind(platform_filter)
+    .fetch_all(&state.db)
+    .await?;
+
+    let by_channel: Vec<ShareFunnelChannelRow> = ch_rows
+        .into_iter()
+        .map(|(channel, direction, hits)| ShareFunnelChannelRow {
+            channel,
+            direction,
+            hits,
+        })
+        .collect();
+
+    let daily_rows: Vec<(chrono::NaiveDate, i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT
+            day,
+            COALESCE(SUM(CASE WHEN direction = 'outbound' THEN hits ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN direction = 'inbound' THEN hits ELSE 0 END), 0)::bigint
+        FROM share_funnel_daily
+        WHERE day >= $1
+          AND ($2::text IS NULL OR platform = $2)
+        GROUP BY day
+        ORDER BY day ASC
+        "#,
+    )
+    .bind(since_day)
+    .bind(platform_filter)
+    .fetch_all(&state.db)
+    .await?;
+
+    let daily: Vec<ShareFunnelDailyRow> = daily_rows
+        .into_iter()
+        .map(|(day, outbound, inbound)| ShareFunnelDailyRow {
+            day: day.format("%Y-%m-%d").to_string(),
+            outbound,
+            inbound,
+        })
+        .collect();
+
+    Ok(Json(AdminShareFunnelStatsResponse {
+        days,
+        total_outbound,
+        total_inbound,
+        conversion_rate: calc_funnel_rate(total_inbound, total_outbound),
+        by_source,
+        by_channel,
+        daily,
+    }))
+}
