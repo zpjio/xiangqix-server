@@ -468,12 +468,20 @@ pub fn build_router(state: AppState) -> Router {
                 .post(routes::admin::admin_create_billing_coupon),
         )
         .route(
+            "/v1/admin/billing/coupons/{id}",
+            axum::routing::patch(routes::admin::admin_patch_billing_coupon),
+        )
+        .route(
             "/v1/admin/affiliates",
             get(routes::admin::admin_list_affiliates).post(routes::admin::admin_upsert_affiliate),
         )
         .route(
             "/v1/admin/affiliates/commissions",
             get(routes::admin::admin_list_affiliate_commissions),
+        )
+        .route(
+            "/v1/admin/affiliates/commissions/{id}",
+            axum::routing::patch(routes::admin::admin_patch_affiliate_commission),
         )
         .route(
             "/v1/admin/users/{id}/credits",

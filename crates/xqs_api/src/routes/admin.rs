@@ -3932,7 +3932,10 @@ pub async fn admin_delete_puzzle_pool(
 #[serde(rename_all = "camelCase")]
 pub struct AdminBillingOrdersQuery {
     pub status: Option<String>,
+    pub channel: Option<String>,
+    pub q: Option<String>,
     pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 pub async fn admin_list_billing_orders(
@@ -3941,13 +3944,20 @@ pub async fn admin_list_billing_orders(
     Query(query): Query<AdminBillingOrdersQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let _ip = verify_admin_request(&state, &headers).await?;
-    let orders = crate::services::billing::admin_list_orders(
+    let res = crate::services::billing::admin_list_orders(
         &state.db,
         query.status.as_deref(),
-        query.limit.unwrap_or(100),
+        query.channel.as_deref(),
+        query.q.as_deref(),
+        query.limit.unwrap_or(50),
+        query.offset.unwrap_or(0),
     )
     .await?;
-    Ok(Json(json!({ "orders": orders })))
+    Ok(Json(json!({
+        "total": res.total,
+        "stats": res.stats,
+        "orders": res.orders,
+    })))
 }
 
 pub async fn admin_list_billing_skus(
@@ -4089,6 +4099,30 @@ pub async fn admin_create_billing_coupon(
     Ok(Json(json!({ "coupon": coupon })))
 }
 
+pub async fn admin_patch_billing_coupon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(coupon_id): Path<Uuid>,
+    Json(req): Json<crate::services::billing::PatchCouponInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let coupon = crate::services::billing::admin_patch_coupon(&state.db, coupon_id, req).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "billing.coupon_updated",
+        &ip,
+        json!({
+            "couponId": coupon.id,
+            "code": coupon.code,
+            "active": coupon.active,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "coupon": coupon })))
+}
+
 pub async fn admin_list_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4223,6 +4257,36 @@ pub async fn admin_list_affiliate_commissions(
     )
     .await?;
     Ok(Json(json!({ "commissions": items })))
+}
+
+pub async fn admin_patch_affiliate_commission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(commission_id): Path<Uuid>,
+    Json(req): Json<crate::services::billing::PatchAffiliateCommissionInput>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let updated = crate::services::billing::admin_update_affiliate_commission_status(
+        &state.db,
+        commission_id,
+        req,
+    )
+    .await?;
+    write_audit_log(
+        &state.db,
+        Some(updated.user_id),
+        "admin",
+        "affiliates.commission_updated",
+        &ip,
+        json!({
+            "commissionId": updated.id,
+            "partnerCode": updated.partner_code,
+            "status": updated.status,
+            "commissionCents": updated.commission_cents,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "commission": updated })))
 }
 
 pub async fn admin_adjust_user_credits(

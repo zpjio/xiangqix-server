@@ -998,6 +998,8 @@ pub struct AdminBillingOrderDto {
     pub plan_code: String,
     pub amount_cents: i32,
     pub amount_yuan: String,
+    pub coupon_code: Option<String>,
+    pub discount_cents: i32,
     pub channel: String,
     pub provider: String,
     pub provider_order_id: Option<String>,
@@ -1008,49 +1010,120 @@ pub struct AdminBillingOrderDto {
     pub created_at: i64,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBillingOrdersStatsDto {
+    pub total_orders: i64,
+    pub paid_orders: i64,
+    pub paid_amount_cents: i64,
+    pub awaiting_approval_orders: i64,
+    pub pending_orders: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBillingOrdersListResult {
+    pub total: i64,
+    pub stats: AdminBillingOrdersStatsDto,
+    pub orders: Vec<AdminBillingOrderDto>,
+}
+
 pub async fn admin_list_orders(
     pool: &PgPool,
     status_filter: Option<&str>,
+    channel_filter: Option<&str>,
+    q_filter: Option<&str>,
     limit: i64,
-) -> Result<Vec<AdminBillingOrderDto>, ApiError> {
+    offset: i64,
+) -> Result<AdminBillingOrdersListResult, ApiError> {
     let clamped = limit.clamp(1, 200);
-    let rows = if let Some(st) = status_filter.filter(|s| !s.trim().is_empty() && *s != "all") {
-        sqlx::query(
-            r#"
-            SELECT o.id, o.out_trade_no, o.user_id, u.nickname AS user_nickname,
-                   o.sku_code, o.sku_name, o.plan_code, o.amount_cents,
-                   o.channel, o.provider, o.provider_order_id, o.remark_code,
-                   o.status, o.entitlement_id, o.paid_at, o.created_at
-            FROM billing_orders o
-            JOIN users u ON u.id = o.user_id
-            WHERE o.status = $1
-            ORDER BY o.created_at DESC
-            LIMIT $2
-            "#,
-        )
-        .bind(st.trim())
-        .bind(clamped)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query(
-            r#"
-            SELECT o.id, o.out_trade_no, o.user_id, u.nickname AS user_nickname,
-                   o.sku_code, o.sku_name, o.plan_code, o.amount_cents,
-                   o.channel, o.provider, o.provider_order_id, o.remark_code,
-                   o.status, o.entitlement_id, o.paid_at, o.created_at
-            FROM billing_orders o
-            JOIN users u ON u.id = o.user_id
-            ORDER BY o.created_at DESC
-            LIMIT $1
-            "#,
-        )
-        .bind(clamped)
-        .fetch_all(pool)
-        .await?
+    let safe_offset = offset.max(0);
+    let status = status_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let channel = channel_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let q = q_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
+
+    let stats_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*)::bigint AS total_orders,
+            COUNT(*) FILTER (WHERE status = 'paid')::bigint AS paid_orders,
+            COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0)::bigint AS paid_amount_cents,
+            COUNT(*) FILTER (WHERE status = 'awaiting_approval')::bigint AS awaiting_approval_orders,
+            COUNT(*) FILTER (WHERE status = 'pending')::bigint AS pending_orders
+        FROM billing_orders
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let stats = AdminBillingOrdersStatsDto {
+        total_orders: stats_row.get("total_orders"),
+        paid_orders: stats_row.get("paid_orders"),
+        paid_amount_cents: stats_row.get("paid_amount_cents"),
+        awaiting_approval_orders: stats_row.get("awaiting_approval_orders"),
+        pending_orders: stats_row.get("pending_orders"),
     };
 
-    Ok(rows
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM billing_orders o
+        JOIN users u ON u.id = o.user_id
+        WHERE ($1::text IS NULL OR o.status = $1)
+          AND ($2::text IS NULL OR o.channel = $2)
+          AND ($3::text IS NULL
+               OR o.out_trade_no ILIKE $3
+               OR COALESCE(o.provider_order_id, '') ILIKE $3
+               OR COALESCE(o.remark_code, '') ILIKE $3
+               OR COALESCE(o.coupon_code, '') ILIKE $3
+               OR u.nickname ILIKE $3
+               OR o.user_id::text ILIKE $3)
+        "#,
+    )
+    .bind(status)
+    .bind(channel)
+    .bind(q.as_deref())
+    .fetch_one(pool)
+    .await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT o.id, o.out_trade_no, o.user_id, u.nickname AS user_nickname,
+               o.sku_code, o.sku_name, o.plan_code, o.amount_cents,
+               o.coupon_code, COALESCE(o.discount_cents, 0) AS discount_cents,
+               o.channel, o.provider, o.provider_order_id, o.remark_code,
+               o.status, o.entitlement_id, o.paid_at, o.created_at
+        FROM billing_orders o
+        JOIN users u ON u.id = o.user_id
+        WHERE ($1::text IS NULL OR o.status = $1)
+          AND ($2::text IS NULL OR o.channel = $2)
+          AND ($3::text IS NULL
+               OR o.out_trade_no ILIKE $3
+               OR COALESCE(o.provider_order_id, '') ILIKE $3
+               OR COALESCE(o.remark_code, '') ILIKE $3
+               OR COALESCE(o.coupon_code, '') ILIKE $3
+               OR u.nickname ILIKE $3
+               OR o.user_id::text ILIKE $3)
+        ORDER BY o.created_at DESC
+        LIMIT $4 OFFSET $5
+        "#,
+    )
+    .bind(status)
+    .bind(channel)
+    .bind(q.as_deref())
+    .bind(clamped)
+    .bind(safe_offset)
+    .fetch_all(pool)
+    .await?;
+
+    let orders = rows
         .into_iter()
         .map(|row| {
             let amount_cents: i32 = row.get("amount_cents");
@@ -1066,6 +1139,8 @@ pub async fn admin_list_orders(
                 plan_code: row.get("plan_code"),
                 amount_cents,
                 amount_yuan: cents_to_yuan(amount_cents),
+                coupon_code: row.get("coupon_code"),
+                discount_cents: row.get("discount_cents"),
                 channel: row.get("channel"),
                 provider: row.get("provider"),
                 provider_order_id: row.get("provider_order_id"),
@@ -1076,7 +1151,13 @@ pub async fn admin_list_orders(
                 created_at: created_at.timestamp_millis(),
             }
         })
-        .collect())
+        .collect();
+
+    Ok(AdminBillingOrdersListResult {
+        total,
+        stats,
+        orders,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,7 +1903,15 @@ pub struct AdminBillingCouponDto {
     pub max_uses: Option<i32>,
     pub used_count: i32,
     pub per_user_limit: i32,
+    pub starts_at: Option<i64>,
+    pub ends_at: Option<i64>,
     pub campaign_tag: String,
+    pub active: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchCouponInput {
     pub active: bool,
 }
 
@@ -1850,7 +1939,8 @@ pub async fn admin_list_coupons(pool: &PgPool) -> Result<Vec<AdminBillingCouponD
     let rows = sqlx::query(
         r#"
         SELECT id, code, description, discount_type, discount_value, min_amount_cents,
-               sku_codes, max_uses, used_count, per_user_limit, campaign_tag, active
+               sku_codes, max_uses, used_count, per_user_limit, starts_at, ends_at,
+               campaign_tag, active
         FROM billing_coupons
         ORDER BY created_at DESC
         LIMIT 200
@@ -1861,19 +1951,25 @@ pub async fn admin_list_coupons(pool: &PgPool) -> Result<Vec<AdminBillingCouponD
 
     Ok(rows
         .into_iter()
-        .map(|row| AdminBillingCouponDto {
-            id: row.get("id"),
-            code: row.get("code"),
-            description: row.get("description"),
-            discount_type: row.get("discount_type"),
-            discount_value: row.get("discount_value"),
-            min_amount_cents: row.get("min_amount_cents"),
-            sku_codes: row.get("sku_codes"),
-            max_uses: row.get("max_uses"),
-            used_count: row.get("used_count"),
-            per_user_limit: row.get("per_user_limit"),
-            campaign_tag: row.get("campaign_tag"),
-            active: row.get("active"),
+        .map(|row| {
+            let starts_at: Option<DateTime<Utc>> = row.get("starts_at");
+            let ends_at: Option<DateTime<Utc>> = row.get("ends_at");
+            AdminBillingCouponDto {
+                id: row.get("id"),
+                code: row.get("code"),
+                description: row.get("description"),
+                discount_type: row.get("discount_type"),
+                discount_value: row.get("discount_value"),
+                min_amount_cents: row.get("min_amount_cents"),
+                sku_codes: row.get("sku_codes"),
+                max_uses: row.get("max_uses"),
+                used_count: row.get("used_count"),
+                per_user_limit: row.get("per_user_limit"),
+                starts_at: starts_at.map(|dt| dt.timestamp_millis()),
+                ends_at: ends_at.map(|dt| dt.timestamp_millis()),
+                campaign_tag: row.get("campaign_tag"),
+                active: row.get("active"),
+            }
         })
         .collect())
 }
@@ -1952,8 +2048,51 @@ pub async fn admin_create_coupon(
         max_uses: input.max_uses,
         used_count: 0,
         per_user_limit,
+        starts_at: starts_at.map(|dt| dt.timestamp_millis()),
+        ends_at: ends_at.map(|dt| dt.timestamp_millis()),
         campaign_tag: input.campaign_tag.trim().to_string(),
         active: true,
+    })
+}
+
+pub async fn admin_patch_coupon(
+    pool: &PgPool,
+    coupon_id: Uuid,
+    input: PatchCouponInput,
+) -> Result<AdminBillingCouponDto, ApiError> {
+    let row = sqlx::query(
+        r#"
+        UPDATE billing_coupons
+        SET active = $2, updated_at = now()
+        WHERE id = $1
+        RETURNING id, code, description, discount_type, discount_value, min_amount_cents,
+                  sku_codes, max_uses, used_count, per_user_limit, starts_at, ends_at,
+                  campaign_tag, active
+        "#,
+    )
+    .bind(coupon_id)
+    .bind(input.active)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("coupon_not_found", "优惠码不存在"))?;
+
+    let starts_at: Option<DateTime<Utc>> = row.get("starts_at");
+    let ends_at: Option<DateTime<Utc>> = row.get("ends_at");
+    Ok(AdminBillingCouponDto {
+        id: row.get("id"),
+        code: row.get("code"),
+        description: row.get("description"),
+        discount_type: row.get("discount_type"),
+        discount_value: row.get("discount_value"),
+        min_amount_cents: row.get("min_amount_cents"),
+        sku_codes: row.get("sku_codes"),
+        max_uses: row.get("max_uses"),
+        used_count: row.get("used_count"),
+        per_user_limit: row.get("per_user_limit"),
+        starts_at: starts_at.map(|dt| dt.timestamp_millis()),
+        ends_at: ends_at.map(|dt| dt.timestamp_millis()),
+        campaign_tag: row.get("campaign_tag"),
+        active: row.get("active"),
     })
 }
 
@@ -2189,6 +2328,57 @@ pub async fn admin_list_affiliate_commissions(
             }
         })
         .collect())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchAffiliateCommissionInput {
+    pub status: String,
+}
+
+pub async fn admin_update_affiliate_commission_status(
+    pool: &PgPool,
+    commission_id: Uuid,
+    input: PatchAffiliateCommissionInput,
+) -> Result<AdminAffiliateCommissionDto, ApiError> {
+    let status = input.status.trim();
+    if !matches!(status, "pending" | "settled" | "reversed") {
+        return Err(ApiError::bad_request(
+            "invalid_commission_status",
+            "佣金状态仅支持 pending、settled 或 reversed",
+        ));
+    }
+
+    let row = sqlx::query(
+        r#"
+        UPDATE affiliate_commissions
+        SET status = $2,
+            settled_at = CASE WHEN $2 = 'settled' THEN now() ELSE NULL END
+        WHERE id = $1
+        RETURNING id, partner_code, order_id, user_id, order_amount_cents,
+                  commission_bps, commission_cents, status, created_at, settled_at
+        "#,
+    )
+    .bind(commission_id)
+    .bind(status)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("commission_not_found", "分销佣金记录不存在"))?;
+
+    let created_at: DateTime<Utc> = row.get("created_at");
+    let settled_at: Option<DateTime<Utc>> = row.get("settled_at");
+    Ok(AdminAffiliateCommissionDto {
+        id: row.get("id"),
+        partner_code: row.get("partner_code"),
+        order_id: row.get("order_id"),
+        user_id: row.get("user_id"),
+        order_amount_cents: row.get("order_amount_cents"),
+        commission_bps: row.get("commission_bps"),
+        commission_cents: row.get("commission_cents"),
+        status: row.get("status"),
+        created_at: created_at.timestamp_millis(),
+        settled_at: settled_at.map(|dt| dt.timestamp_millis()),
+    })
 }
 
 pub async fn admin_adjust_user_credits(
