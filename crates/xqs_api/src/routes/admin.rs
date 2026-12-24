@@ -8,6 +8,7 @@
 //!    opaque admin session tokens (`adm_<64_hex>`) stored as SHA-256 hashes in Redis.
 //! 4. Parameterized `sqlx` queries + immutable `audit_log` entries on all login and write actions.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use axum::extract::{Path, Query, State};
@@ -483,6 +484,7 @@ pub struct AdminUsersQuery {
     pub q: Option<String>,
     pub status: Option<String>,
     pub plan: Option<String>,
+    pub sort: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -506,6 +508,7 @@ pub struct AdminUserSummaryDto {
     pub updated_at: i64,
     pub plan_code: String,
     pub plan_expires_at: Option<i64>,
+    pub credits_balance: i64,
     pub synced_games_count: i64,
     pub total_sync_bytes: i64,
     pub active_devices_count: i64,
@@ -514,8 +517,20 @@ pub struct AdminUserSummaryDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AdminUsersStatsDto {
+    pub total_users: i64,
+    pub active_members: i64,
+    pub yearly_members: i64,
+    pub lifetime_members: i64,
+    pub expiring_soon_members: i64,
+    pub banned_users: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdminUsersListResponse {
     pub total: i64,
+    pub stats: AdminUsersStatsDto,
     pub users: Vec<AdminUserSummaryDto>,
 }
 
@@ -526,6 +541,7 @@ pub async fn list_users(
 ) -> Result<Json<AdminUsersListResponse>, ApiError> {
     let _ip = verify_admin_request(&state, &headers).await?;
     let now = Utc::now();
+    let expiring_cutoff = now + Duration::days(7);
     let q = query
         .q
         .as_deref()
@@ -542,32 +558,125 @@ pub async fn list_users(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let order_by_sql = match query.sort.as_deref().map(str::trim) {
+        Some("expires_asc") => "ORDER BY member_expires_at ASC NULLS LAST, u.created_at DESC",
+        Some("games_desc") => "ORDER BY synced_games_count DESC, u.created_at DESC",
+        Some("devices_desc") => "ORDER BY active_devices_count DESC, u.created_at DESC",
+        _ => "ORDER BY u.created_at DESC",
+    };
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
 
-    let total: i64 = sqlx::query_scalar(
+    let stats_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*)::bigint AS total_users,
+            COUNT(*) FILTER (WHERE u.status = 'banned')::bigint AS banned_users,
+            COUNT(*) FILTER (
+                WHERE EXISTS (
+                    SELECT 1 FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $1)
+                )
+            )::bigint AS active_members,
+            COUNT(*) FILTER (
+                WHERE EXISTS (
+                    SELECT 1 FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code = 'member_yearly' AND (e.ends_at IS NULL OR e.ends_at > $1)
+                )
+            )::bigint AS yearly_members,
+            COUNT(*) FILTER (
+                WHERE EXISTS (
+                    SELECT 1 FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at IS NULL
+                )
+            )::bigint AS lifetime_members,
+            COUNT(*) FILTER (
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at IS NULL
+                )
+                AND (
+                    SELECT MAX(e.ends_at) FROM entitlements e
+                    WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at > $1
+                ) <= $2
+            )::bigint AS expiring_soon_members
+        FROM users u
+        "#,
+    )
+    .bind(now)
+    .bind(expiring_cutoff)
+    .fetch_one(&state.db)
+    .await?;
+
+    let stats = AdminUsersStatsDto {
+        total_users: stats_row.get("total_users"),
+        active_members: stats_row.get("active_members"),
+        yearly_members: stats_row.get("yearly_members"),
+        lifetime_members: stats_row.get("lifetime_members"),
+        expiring_soon_members: stats_row.get("expiring_soon_members"),
+        banned_users: stats_row.get("banned_users"),
+    };
+
+    let plan_where_clause = r#"
+        ($3::text IS NULL
+          OR ($3 = 'member' AND EXISTS (
+              SELECT 1 FROM entitlements e
+              WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
+          ))
+          OR ($3 = 'member_only'
+              AND EXISTS (
+                  SELECT 1 FROM entitlements e
+                  WHERE e.user_id = u.id AND e.plan_code = 'member' AND (e.ends_at IS NULL OR e.ends_at > $4)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM entitlements e
+                  WHERE e.user_id = u.id AND e.plan_code = 'member_yearly' AND (e.ends_at IS NULL OR e.ends_at > $4)
+              ))
+          OR ($3 = 'member_yearly' AND EXISTS (
+              SELECT 1 FROM entitlements e
+              WHERE e.user_id = u.id AND e.plan_code = 'member_yearly' AND (e.ends_at IS NULL OR e.ends_at > $4)
+          ))
+          OR ($3 = 'lifetime' AND EXISTS (
+              SELECT 1 FROM entitlements e
+              WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at IS NULL
+          ))
+          OR ($3 = 'expiring_soon'
+              AND NOT EXISTS (
+                  SELECT 1 FROM entitlements e
+                  WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at IS NULL
+              )
+              AND (
+                  SELECT MAX(e.ends_at) FROM entitlements e
+                  WHERE e.user_id = u.id AND e.plan_code <> 'free' AND e.ends_at > $4
+              ) <= $5)
+          OR ($3 = 'free' AND NOT EXISTS (
+              SELECT 1 FROM entitlements e
+              WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
+          ))
+        )
+    "#;
+
+    let count_sql = format!(
         r#"
         SELECT COUNT(*)::bigint
         FROM users u
         WHERE ($1::text IS NULL OR u.nickname ILIKE $1 OR u.id::text ILIKE $1
                OR EXISTS (SELECT 1 FROM identities i WHERE i.user_id = u.id AND i.provider_uid ILIKE $1))
           AND ($2::text IS NULL OR u.status = $2)
-          AND ($3::text IS NULL OR (
-               CASE WHEN EXISTS (
-                   SELECT 1 FROM entitlements e
-                   WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
-               ) THEN 'member' ELSE 'free' END
-          ) = $3)
-        "#,
-    )
-    .bind(q.as_deref())
-    .bind(status_filter)
-    .bind(plan_filter)
-    .bind(now)
-    .fetch_one(&state.db)
-    .await?;
+          AND {plan_where_clause}
+        "#
+    );
 
-    let rows = sqlx::query(
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(q.as_deref())
+        .bind(status_filter)
+        .bind(plan_filter)
+        .bind(now)
+        .bind(expiring_cutoff)
+        .fetch_one(&state.db)
+        .await?;
+
+    let list_sql = format!(
         r#"
         SELECT
             u.id,
@@ -597,6 +706,10 @@ pub async fn list_users(
                 FROM entitlements e
                 WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
             ) AS is_member,
+            COALESCE(
+                (SELECT w.balance FROM user_credit_wallets w WHERE w.user_id = u.id),
+                0
+            )::bigint AS credits_balance,
             (
                 SELECT COUNT(*)::bigint
                 FROM sync_records sr
@@ -616,24 +729,46 @@ pub async fn list_users(
         WHERE ($1::text IS NULL OR u.nickname ILIKE $1 OR u.id::text ILIKE $1
                OR EXISTS (SELECT 1 FROM identities i WHERE i.user_id = u.id AND i.provider_uid ILIKE $1))
           AND ($2::text IS NULL OR u.status = $2)
-          AND ($3::text IS NULL OR (
-               CASE WHEN EXISTS (
-                   SELECT 1 FROM entitlements e
-                   WHERE e.user_id = u.id AND e.plan_code <> 'free' AND (e.ends_at IS NULL OR e.ends_at > $4)
-               ) THEN 'member' ELSE 'free' END
-          ) = $3)
-        ORDER BY u.created_at DESC
-        LIMIT $5 OFFSET $6
-        "#,
-    )
-    .bind(q.as_deref())
-    .bind(status_filter)
-    .bind(plan_filter)
-    .bind(now)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await?;
+          AND {plan_where_clause}
+        {order_by_sql}
+        LIMIT $6 OFFSET $7
+        "#
+    );
+
+    let rows = sqlx::query(&list_sql)
+        .bind(q.as_deref())
+        .bind(status_filter)
+        .bind(plan_filter)
+        .bind(now)
+        .bind(expiring_cutoff)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db)
+        .await?;
+
+    let user_ids: Vec<Uuid> = rows.iter().map(|r| r.get::<Uuid, _>("id")).collect();
+    let mut identities_map: HashMap<Uuid, Vec<AdminIdentityDto>> = HashMap::new();
+    if !user_ids.is_empty() {
+        let id_rows = sqlx::query(
+            "SELECT user_id, provider, provider_uid, last_used_at FROM identities WHERE user_id = ANY($1) ORDER BY created_at ASC",
+        )
+        .bind(&user_ids)
+        .fetch_all(&state.db)
+        .await?;
+
+        for r in id_rows {
+            let uid: Uuid = r.get("user_id");
+            let last: Option<DateTime<Utc>> = r.get("last_used_at");
+            identities_map
+                .entry(uid)
+                .or_default()
+                .push(AdminIdentityDto {
+                    provider: r.get("provider"),
+                    provider_uid: r.get("provider_uid"),
+                    last_used_at: last.map(|dt| dt.timestamp_millis()),
+                });
+        }
+    }
 
     let mut users = Vec::with_capacity(rows.len());
     for row in rows {
@@ -643,25 +778,6 @@ pub async fn list_users(
         let member_expires_at: Option<DateTime<Utc>> = row.get("member_expires_at");
         let created_at: DateTime<Utc> = row.get("created_at");
         let updated_at: DateTime<Utc> = row.get("updated_at");
-
-        let id_rows = sqlx::query(
-            "SELECT provider, provider_uid, last_used_at FROM identities WHERE user_id = $1 ORDER BY created_at ASC",
-        )
-        .bind(uid)
-        .fetch_all(&state.db)
-        .await?;
-
-        let identities = id_rows
-            .into_iter()
-            .map(|r| {
-                let last: Option<DateTime<Utc>> = r.get("last_used_at");
-                AdminIdentityDto {
-                    provider: r.get("provider"),
-                    provider_uid: r.get("provider_uid"),
-                    last_used_at: last.map(|dt| dt.timestamp_millis()),
-                }
-            })
-            .collect();
 
         users.push(AdminUserSummaryDto {
             user_id: uid,
@@ -678,14 +794,19 @@ pub async fn list_users(
                 "free".to_string()
             },
             plan_expires_at: member_expires_at.map(|dt| dt.timestamp_millis()),
+            credits_balance: row.get("credits_balance"),
             synced_games_count: row.get("synced_games_count"),
             total_sync_bytes: row.get("total_sync_bytes"),
             active_devices_count: row.get("active_devices_count"),
-            identities,
+            identities: identities_map.remove(&uid).unwrap_or_default(),
         });
     }
 
-    Ok(Json(AdminUsersListResponse { total, users }))
+    Ok(Json(AdminUsersListResponse {
+        total,
+        stats,
+        users,
+    }))
 }
 
 #[derive(Serialize)]
@@ -850,6 +971,14 @@ pub async fn get_user_detail(
         entity_map.insert(et, json!({ "count": cnt, "bytes": b }));
     }
 
+    let credits_balance: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(balance, 0)::bigint FROM user_credit_wallets WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(0);
+
     let created_at: DateTime<Utc> = u_row.get("created_at");
     let updated_at: DateTime<Utc> = u_row.get("updated_at");
 
@@ -862,6 +991,7 @@ pub async fn get_user_detail(
         updated_at: updated_at.timestamp_millis(),
         plan_code: eff.plan_code,
         plan_expires_at: eff.expires_at.map(|dt| dt.timestamp_millis()),
+        credits_balance,
         synced_games_count,
         total_sync_bytes,
         active_devices_count: sessions.len() as i64,
@@ -952,7 +1082,8 @@ pub async fn patch_user(
 #[serde(rename_all = "camelCase")]
 pub struct AdminGrantEntitlementRequest {
     pub plan_code: Option<String>,
-    pub duration_days: i64,
+    /// `None` 表示永久有效（终身会员）；`Some(days)` 需在 1 ~ 36500 天之间。
+    pub duration_days: Option<i64>,
     pub note: Option<String>,
 }
 
@@ -970,11 +1101,19 @@ pub async fn grant_user_entitlement(
         .filter(|s| !s.is_empty())
         .unwrap_or("member")
         .to_string();
-    if req.duration_days <= 0 || req.duration_days > 36_500 {
+    if !matches!(plan_code.as_str(), "member" | "member_yearly") {
         return Err(ApiError::bad_request(
-            "invalid_duration",
-            "会员天数需在 1 ~ 36500 天之间",
+            "invalid_plan_code",
+            "仅支持赠送 member（Pro 月/季卡）或 member_yearly（Pro 年卡/终身）方案",
         ));
+    }
+    if let Some(days) = req.duration_days {
+        if days <= 0 || days > 36_500 {
+            return Err(ApiError::bad_request(
+                "invalid_duration",
+                "会员天数需在 1 ~ 36500 天之间",
+            ));
+        }
     }
 
     let now = Utc::now();
@@ -988,21 +1127,84 @@ pub async fn grant_user_entitlement(
         return Err(ApiError::not_found("user_not_found", "用户不存在"));
     }
 
-    let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+    let plan_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM plans WHERE code = $1")
+        .bind(&plan_code)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if plan_exists.is_none() {
+        return Err(ApiError::bad_request(
+            "plan_not_found",
+            "目标会员方案未配置",
+        ));
+    }
+
+    // 防止对已拥有同档或更高档永久会员的用户重复叠加
+    let already_lifetime: bool = sqlx::query_scalar(
         r#"
-        SELECT MAX(ends_at)
-        FROM entitlements
-        WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
+        SELECT EXISTS (
+            SELECT 1 FROM entitlements
+            WHERE user_id = $1
+              AND ends_at IS NULL
+              AND (plan_code = 'member_yearly' OR plan_code = $2)
+        )
         "#,
     )
     .bind(user_id)
     .bind(&plan_code)
-    .bind(now)
     .fetch_one(&mut *tx)
     .await?;
+    if already_lifetime {
+        return Err(ApiError::conflict(
+            "already_lifetime_member",
+            "该用户已拥有永久会员权益，无需重复延期",
+        ));
+    }
 
-    let base_start = current_max_end.unwrap_or(now);
-    let ends_at = base_start + Duration::days(req.duration_days);
+    let mut carryover_days: i64 = 0;
+    let ends_at: Option<DateTime<Utc>> = if let Some(days) = req.duration_days {
+        let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT MAX(ends_at)
+            FROM entitlements
+            WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(&plan_code)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let base_start = if let Some(existing_end) = current_max_end {
+            existing_end
+        } else if plan_code == "member_yearly" {
+            // 从普通 Pro 升级到年卡时，与支付/兑换码保持一致：按 50% 折算剩余天数
+            let member_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+                r#"
+                SELECT MAX(ends_at)
+                FROM entitlements
+                WHERE user_id = $1 AND plan_code = 'member' AND ends_at > $2
+                "#,
+            )
+            .bind(user_id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(m_end) = member_max_end {
+                let half = (m_end - now) / 2;
+                carryover_days = half.num_days();
+                now + half
+            } else {
+                now
+            }
+        } else {
+            now
+        };
+        Some(base_start + Duration::days(days))
+    } else {
+        None
+    };
+
     let note = req
         .note
         .as_deref()
@@ -1032,7 +1234,7 @@ pub async fn grant_user_entitlement(
         &state.db,
         user_id,
         &plan_code,
-        Some(ends_at),
+        ends_at,
         "管理员赠送",
         Some(&dedupe),
     )
@@ -1048,7 +1250,9 @@ pub async fn grant_user_entitlement(
             "entitlementId": ent_id,
             "planCode": plan_code,
             "durationDays": req.duration_days,
-            "endsAt": ends_at.timestamp_millis(),
+            "lifetime": ends_at.is_none(),
+            "carryoverDays": carryover_days,
+            "endsAt": ends_at.map(|dt| dt.timestamp_millis()),
             "note": note,
         }),
     )
@@ -1060,7 +1264,7 @@ pub async fn grant_user_entitlement(
         source: "admin".to_string(),
         source_ref: note,
         starts_at: now.timestamp_millis(),
-        ends_at: Some(ends_at.timestamp_millis()),
+        ends_at: ends_at.map(|dt| dt.timestamp_millis()),
         created_at: now.timestamp_millis(),
         active: true,
     }))
