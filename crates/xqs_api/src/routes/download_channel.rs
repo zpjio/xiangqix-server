@@ -7,7 +7,6 @@
 //! `/v1/admin/download-channel` 读写通道配置；`/v1/download/{*key}`
 //! 在 cdn 模式下生成带阿里云 URL 鉴权签名的 302 跳转，把流量切到 CDN。
 
-use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -23,7 +22,7 @@ use sqlx::Row;
 use utoipa::ToSchema;
 
 use crate::error::ApiError;
-use crate::routes::admin::verify_admin_request;
+use crate::routes::admin::{verify_admin_request, write_audit_log};
 use crate::state::AppState;
 
 /// 签名 URL 过期秒数（阿里云 URL 鉴权常见取值，10 分钟）。
@@ -240,8 +239,10 @@ pub fn build_cdn_redirect(channel: &DownloadChannel, key: &str) -> Result<Respon
 pub struct DownloadChannelDto {
     pub mode: String,
     pub cdn_base: String,
-    /// 是否已配置 URL 鉴权密钥（不回显密钥明文）
+    /// 是否已配置 URL 鉴权主密钥 A（不回显密钥明文）
     pub cdn_auth_configured: bool,
+    /// 是否已配置 URL 鉴权备密钥 B（不回显密钥明文）
+    pub cdn_auth_key_b_configured: bool,
 }
 
 impl From<&DownloadChannel> for DownloadChannelDto {
@@ -251,6 +252,11 @@ impl From<&DownloadChannel> for DownloadChannelDto {
             cdn_base: c.cdn_base.clone(),
             cdn_auth_configured: c
                 .cdn_auth_key_a
+                .as_deref()
+                .map(|k| !k.is_empty())
+                .unwrap_or(false),
+            cdn_auth_key_b_configured: c
+                .cdn_auth_key_b
                 .as_deref()
                 .map(|k| !k.is_empty())
                 .unwrap_or(false),
@@ -359,23 +365,22 @@ pub async fn update_download_channel(
     drop(guard);
 
     let detail = json!({
-        "clientIp": ip,
         "prevMode": prev_mode,
         "mode": mode,
         "cdnBase": cdn_base,
         "authKeyAUpdated": auth_key_a_updated,
         "authKeyBUpdated": auth_key_b_updated,
+        "authKeyAConfigured": !cdn_auth_key_a.is_empty(),
+        "authKeyBConfigured": !cdn_auth_key_b.is_empty(),
     });
-    let valid_ip = ip.parse::<IpAddr>().ok().map(|a| a.to_string());
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO audit_log (user_id, actor, action, detail, ip)
-        VALUES (NULL, 'admin', 'admin.download_channel.update', $1, NULLIF($2, '')::inet)
-        "#,
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin.download_channel.update",
+        &ip,
+        detail,
     )
-    .bind(detail)
-    .bind(valid_ip.unwrap_or_default())
-    .execute(&state.db)
     .await;
 
     let updated = DownloadChannel {
@@ -507,5 +512,24 @@ mod tests {
         assert_eq!(c.validate_redirect_target("dl/1.5.3/x.exe/extra"), None);
         assert_eq!(c.validate_redirect_target("notdl/1.5.3/x.exe"), None);
         assert_eq!(c.validate_redirect_target("dl/1.5/x.exe"), None);
+    }
+
+    #[test]
+    fn download_channel_dto_exposes_key_a_and_b_status() {
+        let mut c = test_channel("cdn");
+        let dto = DownloadChannelDto::from(&c);
+        assert!(!dto.cdn_auth_configured);
+        assert!(!dto.cdn_auth_key_b_configured);
+
+        c.cdn_auth_key_a = Some("secret_a".to_string());
+        c.cdn_auth_key_b = Some(String::new());
+        let dto = DownloadChannelDto::from(&c);
+        assert!(dto.cdn_auth_configured);
+        assert!(!dto.cdn_auth_key_b_configured);
+
+        c.cdn_auth_key_b = Some("secret_b".to_string());
+        let dto = DownloadChannelDto::from(&c);
+        assert!(dto.cdn_auth_configured);
+        assert!(dto.cdn_auth_key_b_configured);
     }
 }
