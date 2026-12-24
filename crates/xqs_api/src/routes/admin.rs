@@ -416,7 +416,7 @@ pub async fn get_overview(
     let code_row = sqlx::query(
         r#"
         SELECT
-            COALESCE(SUM(max_uses), 0)::bigint AS total_codes,
+            COALESCE(SUM(CASE WHEN revoked_at IS NULL THEN max_uses ELSE used_count END), 0)::bigint AS total_codes,
             COALESCE(SUM(used_count), 0)::bigint AS used_codes
         FROM redeem_codes
         "#,
@@ -1134,6 +1134,7 @@ pub async fn revoke_user_session(
 #[serde(rename_all = "camelCase")]
 pub struct AdminRedeemCodesQuery {
     pub batch: Option<String>,
+    pub status: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -1148,6 +1149,7 @@ pub struct AdminRedeemCodeRowDto {
     pub max_uses: i32,
     pub used_count: i32,
     pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
     pub created_at: i64,
 }
 
@@ -1157,6 +1159,8 @@ pub struct AdminRedemptionRowDto {
     pub id: Uuid,
     pub code_id: Uuid,
     pub batch: String,
+    pub plan_code: String,
+    pub duration_days: i32,
     pub user_id: Uuid,
     pub nickname: String,
     pub redeemed_at: i64,
@@ -1164,9 +1168,29 @@ pub struct AdminRedemptionRowDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AdminRedeemBatchSummaryDto {
+    pub batch: String,
+    pub plan_code: String,
+    pub duration_days: i32,
+    pub code_count: i64,
+    pub unused_count: i64,
+    pub revoked_count: i64,
+    pub expired_count: i64,
+    pub total_used: i64,
+    pub total_capacity: i64,
+    pub active_capacity: i64,
+    pub rate_percent: f64,
+    pub latest_created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdminRedeemCodesListResponse {
+    pub total: i64,
     pub codes: Vec<AdminRedeemCodeRowDto>,
     pub redemptions: Vec<AdminRedemptionRowDto>,
+    pub batches: Vec<AdminRedeemBatchSummaryDto>,
 }
 
 pub async fn list_redeem_codes(
@@ -1180,19 +1204,57 @@ pub async fn list_redeem_codes(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .unwrap_or("all");
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
+    let now = Utc::now();
 
-    let code_rows = sqlx::query(
+    let total: i64 = sqlx::query_scalar(
         r#"
-        SELECT id, batch, plan_code, duration_days, max_uses, used_count, expires_at, created_at
+        SELECT COUNT(*)::bigint
         FROM redeem_codes
         WHERE ($1::text IS NULL OR batch = $1)
-        ORDER BY created_at DESC
-        LIMIT $2 OFFSET $3
+          AND (
+            $2 = 'all'
+            OR ($2 = 'active' AND revoked_at IS NULL AND used_count < max_uses AND (expires_at IS NULL OR expires_at > $3))
+            OR ($2 = 'unused' AND revoked_at IS NULL AND used_count = 0 AND (expires_at IS NULL OR expires_at > $3))
+            OR ($2 = 'exhausted' AND used_count >= max_uses)
+            OR ($2 = 'expired' AND revoked_at IS NULL AND used_count < max_uses AND expires_at IS NOT NULL AND expires_at <= $3)
+            OR ($2 = 'revoked' AND revoked_at IS NOT NULL)
+          )
         "#,
     )
     .bind(batch_filter)
+    .bind(status_filter)
+    .bind(now)
+    .fetch_one(&state.db)
+    .await?;
+
+    let code_rows = sqlx::query(
+        r#"
+        SELECT id, batch, plan_code, duration_days, max_uses, used_count, expires_at, revoked_at, created_at
+        FROM redeem_codes
+        WHERE ($1::text IS NULL OR batch = $1)
+          AND (
+            $2 = 'all'
+            OR ($2 = 'active' AND revoked_at IS NULL AND used_count < max_uses AND (expires_at IS NULL OR expires_at > $3))
+            OR ($2 = 'unused' AND revoked_at IS NULL AND used_count = 0 AND (expires_at IS NULL OR expires_at > $3))
+            OR ($2 = 'exhausted' AND used_count >= max_uses)
+            OR ($2 = 'expired' AND revoked_at IS NULL AND used_count < max_uses AND expires_at IS NOT NULL AND expires_at <= $3)
+            OR ($2 = 'revoked' AND revoked_at IS NOT NULL)
+          )
+        ORDER BY created_at DESC
+        LIMIT $4 OFFSET $5
+        "#,
+    )
+    .bind(batch_filter)
+    .bind(status_filter)
+    .bind(now)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
@@ -1202,6 +1264,7 @@ pub async fn list_redeem_codes(
         .into_iter()
         .map(|r| {
             let exp: Option<DateTime<Utc>> = r.get("expires_at");
+            let rev: Option<DateTime<Utc>> = r.get("revoked_at");
             let created: DateTime<Utc> = r.get("created_at");
             AdminRedeemCodeRowDto {
                 id: r.get("id"),
@@ -1211,20 +1274,76 @@ pub async fn list_redeem_codes(
                 max_uses: r.get("max_uses"),
                 used_count: r.get("used_count"),
                 expires_at: exp.map(|dt| dt.timestamp_millis()),
+                revoked_at: rev.map(|dt| dt.timestamp_millis()),
                 created_at: created.timestamp_millis(),
+            }
+        })
+        .collect();
+
+    let batch_rows = sqlx::query(
+        r#"
+        SELECT
+            batch,
+            MAX(plan_code) AS plan_code,
+            MAX(duration_days) AS duration_days,
+            COUNT(*)::bigint AS code_count,
+            COUNT(*) FILTER (WHERE used_count = 0)::bigint AS unused_count,
+            COUNT(*) FILTER (WHERE revoked_at IS NOT NULL)::bigint AS revoked_count,
+            COUNT(*) FILTER (WHERE revoked_at IS NULL AND used_count < max_uses AND expires_at IS NOT NULL AND expires_at <= $1)::bigint AS expired_count,
+            COALESCE(SUM(used_count), 0)::bigint AS total_used,
+            COALESCE(SUM(max_uses), 0)::bigint AS total_capacity,
+            COALESCE(SUM(CASE WHEN revoked_at IS NULL THEN max_uses ELSE used_count END), 0)::bigint AS active_capacity,
+            MAX(created_at) AS latest_created_at,
+            MAX(expires_at) AS expires_at
+        FROM redeem_codes
+        GROUP BY batch
+        ORDER BY MAX(created_at) DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(now)
+    .fetch_all(&state.db)
+    .await?;
+
+    let batches = batch_rows
+        .into_iter()
+        .map(|r| {
+            let total_used: i64 = r.get("total_used");
+            let active_capacity: i64 = r.get("active_capacity");
+            let rate_percent = if active_capacity > 0 {
+                ((total_used as f64 / active_capacity as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let latest_created: DateTime<Utc> = r.get("latest_created_at");
+            let exp: Option<DateTime<Utc>> = r.get("expires_at");
+            AdminRedeemBatchSummaryDto {
+                batch: r.get("batch"),
+                plan_code: r.get("plan_code"),
+                duration_days: r.get("duration_days"),
+                code_count: r.get("code_count"),
+                unused_count: r.get("unused_count"),
+                revoked_count: r.get("revoked_count"),
+                expired_count: r.get("expired_count"),
+                total_used,
+                total_capacity: r.get("total_capacity"),
+                active_capacity,
+                rate_percent,
+                latest_created_at: latest_created.timestamp_millis(),
+                expires_at: exp.map(|dt| dt.timestamp_millis()),
             }
         })
         .collect();
 
     let red_rows = sqlx::query(
         r#"
-        SELECT r.id, r.code_id, c.batch, r.user_id, u.nickname, r.redeemed_at
+        SELECT r.id, r.code_id, c.batch, c.plan_code, c.duration_days, r.user_id, u.nickname, r.redeemed_at
         FROM redemptions r
         JOIN redeem_codes c ON c.id = r.code_id
         JOIN users u ON u.id = r.user_id
         WHERE ($1::text IS NULL OR c.batch = $1)
         ORDER BY r.redeemed_at DESC
-        LIMIT 50
+        LIMIT 100
         "#,
     )
     .bind(batch_filter)
@@ -1239,6 +1358,8 @@ pub async fn list_redeem_codes(
                 id: r.get("id"),
                 code_id: r.get("code_id"),
                 batch: r.get("batch"),
+                plan_code: r.get("plan_code"),
+                duration_days: r.get("duration_days"),
                 user_id: r.get("user_id"),
                 nickname: r.get("nickname"),
                 redeemed_at: at.timestamp_millis(),
@@ -1246,7 +1367,12 @@ pub async fn list_redeem_codes(
         })
         .collect();
 
-    Ok(Json(AdminRedeemCodesListResponse { codes, redemptions }))
+    Ok(Json(AdminRedeemCodesListResponse {
+        total,
+        codes,
+        redemptions,
+        batches,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1317,6 +1443,23 @@ pub async fn generate_redeem_codes(
         .filter(|s| !s.is_empty())
         .unwrap_or("member")
         .to_string();
+    if plan_code == "free" {
+        return Err(ApiError::bad_request(
+            "invalid_plan_code",
+            "不可为免费方案生成会员兑换码",
+        ));
+    }
+    let plan_exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM plans WHERE code = $1 AND active = true LIMIT 1")
+            .bind(&plan_code)
+            .fetch_optional(&state.db)
+            .await?;
+    if plan_exists.is_none() {
+        return Err(ApiError::bad_request(
+            "invalid_plan_code",
+            "所选会员方案不存在或未启用",
+        ));
+    }
     let max_uses = req.max_uses.unwrap_or(1).clamp(1, 10_000);
     let now = Utc::now();
     let expires_at = req
@@ -1373,6 +1516,312 @@ pub async fn generate_redeem_codes(
         max_uses,
         expires_at: expires_at.map(|dt| dt.timestamp_millis()),
         codes: plaintext_codes,
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminRevokeRedeemCodeResponse {
+    pub id: Uuid,
+    pub revoked_at: i64,
+}
+
+pub async fn revoke_redeem_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(code_id): Path<Uuid>,
+) -> Result<Json<AdminRevokeRedeemCodeResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let mut tx = state.db.begin().await?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT batch, plan_code, duration_days, max_uses, used_count, revoked_at
+        FROM redeem_codes
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(code_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(ApiError::not_found("not_found", "兑换码不存在"));
+    };
+
+    let batch: String = row.get("batch");
+    let plan_code: String = row.get("plan_code");
+    let duration_days: i32 = row.get("duration_days");
+    let max_uses: i32 = row.get("max_uses");
+    let used_count: i32 = row.get("used_count");
+    let existing_revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
+
+    if let Some(revoked_at) = existing_revoked_at {
+        tx.commit().await?;
+        return Ok(Json(AdminRevokeRedeemCodeResponse {
+            id: code_id,
+            revoked_at: revoked_at.timestamp_millis(),
+        }));
+    }
+
+    if used_count >= max_uses {
+        return Err(ApiError::conflict(
+            "redeem_code_exhausted",
+            "该兑换码已全部核销，无法作废",
+        ));
+    }
+
+    let now = Utc::now();
+    sqlx::query("UPDATE redeem_codes SET revoked_at = $2 WHERE id = $1")
+        .bind(code_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "redeem_code.revoked",
+        &ip,
+        json!({
+            "codeId": code_id,
+            "batch": batch,
+            "planCode": plan_code,
+            "durationDays": duration_days,
+            "usedCount": used_count,
+            "maxUses": max_uses,
+        }),
+    )
+    .await;
+
+    Ok(Json(AdminRevokeRedeemCodeResponse {
+        id: code_id,
+        revoked_at: now.timestamp_millis(),
+    }))
+}
+
+pub async fn delete_redeem_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(code_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let mut tx = state.db.begin().await?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT batch, plan_code, duration_days, max_uses, used_count
+        FROM redeem_codes
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(code_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(ApiError::not_found("not_found", "兑换码不存在"));
+    };
+
+    let batch: String = row.get("batch");
+    let plan_code: String = row.get("plan_code");
+    let duration_days: i32 = row.get("duration_days");
+    let max_uses: i32 = row.get("max_uses");
+    let used_count: i32 = row.get("used_count");
+
+    let has_redemption: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM redemptions WHERE code_id = $1 LIMIT 1")
+            .bind(code_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    if used_count > 0 || has_redemption.is_some() {
+        return Err(ApiError::conflict(
+            "redeem_code_already_used",
+            "该兑换码已有核销记录，不可删除；如需停用剩余次数请使用「废弃」操作",
+        ));
+    }
+
+    sqlx::query("DELETE FROM redeem_codes WHERE id = $1")
+        .bind(code_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "redeem_code.deleted",
+        &ip,
+        json!({
+            "codeId": code_id,
+            "batch": batch,
+            "planCode": plan_code,
+            "durationDays": duration_days,
+            "maxUses": max_uses,
+        }),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBatchRedeemCodesActionRequest {
+    pub action: String,
+    pub batch: Option<String>,
+    pub code_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminBatchRedeemCodesActionResponse {
+    pub action: String,
+    pub affected: i64,
+    pub skipped: i64,
+}
+
+pub async fn batch_action_redeem_codes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminBatchRedeemCodesActionRequest>,
+) -> Result<Json<AdminBatchRedeemCodesActionResponse>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let action = req.action.trim().to_ascii_lowercase();
+    if action != "revoke" && action != "delete" {
+        return Err(ApiError::bad_request(
+            "invalid_action",
+            "仅支持 revoke（废弃）或 delete（删除未核销）操作",
+        ));
+    }
+
+    let batch_filter = req
+        .batch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let code_ids = req.code_ids.unwrap_or_default();
+
+    if batch_filter.is_none() && code_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "missing_target",
+            "请指定批次标识或勾选需要处理的兑换码",
+        ));
+    }
+    if code_ids.len() > 200 {
+        return Err(ApiError::bad_request(
+            "too_many_codes",
+            "单次批量操作最多支持 200 张兑换码",
+        ));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let now = Utc::now();
+
+    let total_matched: i64 = if !code_ids.is_empty() {
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM redeem_codes WHERE id = ANY($1)")
+            .bind(&code_ids)
+            .fetch_one(&mut *tx)
+            .await?
+    } else {
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM redeem_codes WHERE batch = $1")
+            .bind(batch_filter.as_deref().unwrap())
+            .fetch_one(&mut *tx)
+            .await?
+    };
+
+    let affected: i64 = match (action.as_str(), !code_ids.is_empty()) {
+        ("delete", true) => sqlx::query(
+            r#"
+                DELETE FROM redeem_codes c
+                WHERE c.id = ANY($1)
+                  AND c.used_count = 0
+                  AND NOT EXISTS (SELECT 1 FROM redemptions r WHERE r.code_id = c.id)
+                "#,
+        )
+        .bind(&code_ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64,
+        ("delete", false) => sqlx::query(
+            r#"
+                DELETE FROM redeem_codes c
+                WHERE c.batch = $1
+                  AND c.used_count = 0
+                  AND NOT EXISTS (SELECT 1 FROM redemptions r WHERE r.code_id = c.id)
+                "#,
+        )
+        .bind(batch_filter.as_deref().unwrap())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64,
+        ("revoke", true) => sqlx::query(
+            r#"
+                UPDATE redeem_codes
+                SET revoked_at = $2
+                WHERE id = ANY($1)
+                  AND revoked_at IS NULL
+                  AND used_count < max_uses
+                "#,
+        )
+        .bind(&code_ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64,
+        ("revoke", false) => sqlx::query(
+            r#"
+                UPDATE redeem_codes
+                SET revoked_at = $2
+                WHERE batch = $1
+                  AND revoked_at IS NULL
+                  AND used_count < max_uses
+                "#,
+        )
+        .bind(batch_filter.as_deref().unwrap())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64,
+        _ => 0,
+    };
+
+    tx.commit().await?;
+    let skipped = (total_matched - affected).max(0);
+
+    let audit_action = if action == "delete" {
+        "redeem_codes.batch_deleted"
+    } else {
+        "redeem_codes.batch_revoked"
+    };
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        audit_action,
+        &ip,
+        json!({
+            "batch": batch_filter,
+            "codeIdsCount": code_ids.len(),
+            "affected": affected,
+            "skipped": skipped,
+        }),
+    )
+    .await;
+
+    Ok(Json(AdminBatchRedeemCodesActionResponse {
+        action,
+        affected,
+        skipped,
     }))
 }
 

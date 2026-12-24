@@ -400,6 +400,18 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::admin::generate_redeem_codes),
         )
         .route(
+            "/v1/admin/redeem-codes/batch-action",
+            post(routes::admin::batch_action_redeem_codes),
+        )
+        .route(
+            "/v1/admin/redeem-codes/{code_id}",
+            delete(routes::admin::delete_redeem_code),
+        )
+        .route(
+            "/v1/admin/redeem-codes/{code_id}/revoke",
+            post(routes::admin::revoke_redeem_code),
+        )
+        .route(
             "/v1/admin/sync-records",
             get(routes::admin::list_sync_records),
         )

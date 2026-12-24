@@ -254,7 +254,7 @@ pub async fn get_entitlements(
 pub fn normalize_redeem_code(raw: &str) -> String {
     raw.trim()
         .chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '－' | '–' | '—'))
         .flat_map(char::to_uppercase)
         .collect()
 }
@@ -332,7 +332,7 @@ pub async fn redeem_code(
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
         r#"
-        SELECT id, batch, plan_code, duration_days, max_uses, used_count, expires_at
+        SELECT id, batch, plan_code, duration_days, max_uses, used_count, expires_at, revoked_at
         FROM redeem_codes
         WHERE code_hash = $1
         FOR UPDATE
@@ -356,7 +356,14 @@ pub async fn redeem_code(
     let max_uses: i32 = row.get("max_uses");
     let used_count: i32 = row.get("used_count");
     let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
+    let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
 
+    if revoked_at.is_some() {
+        return Err(ApiError::bad_request(
+            "redeem_code_revoked",
+            "该兑换码已作废",
+        ));
+    }
     if let Some(exp) = expires_at {
         if exp <= now {
             return Err(ApiError::bad_request(
@@ -385,18 +392,53 @@ pub async fn redeem_code(
         ));
     }
 
-    let current_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+    let has_lifetime: Option<i32> = sqlx::query_scalar(
         r#"
-        SELECT MAX(ends_at)
+        SELECT 1
         FROM entitlements
-        WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
+        WHERE user_id = $1
+          AND ends_at IS NULL
+          AND (plan_code = 'member_yearly' OR plan_code = $2)
+        LIMIT 1
         "#,
     )
     .bind(auth.user_id)
     .bind(&plan_code)
-    .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    if has_lifetime.is_some() {
+        return Err(ApiError::conflict(
+            "already_lifetime_member",
+            "您已是终身版会员，永久享有全部权益，无需重复兑换",
+        ));
+    }
+
+    let current_max_end: Option<DateTime<Utc>> = if plan_code == "member" {
+        sqlx::query_scalar(
+            r#"
+            SELECT MAX(ends_at)
+            FROM entitlements
+            WHERE user_id = $1 AND plan_code IN ('member', 'member_yearly') AND ends_at > $2
+            "#,
+        )
+        .bind(auth.user_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            SELECT MAX(ends_at)
+            FROM entitlements
+            WHERE user_id = $1 AND plan_code = $2 AND ends_at > $3
+            "#,
+        )
+        .bind(auth.user_id)
+        .bind(&plan_code)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?
+    };
 
     let base_start = current_max_end.unwrap_or(now);
     let ends_at = base_start + Duration::days(i64::from(duration_days.max(1)));

@@ -798,16 +798,34 @@ async fn e2e_delta_sync_push_pull_conflict_and_summary() {
     let ov_val: Value = serde_json::from_slice(&body_ov).unwrap();
     assert!(ov_val["totalUsers"].as_i64().unwrap() >= 1);
 
+    // Generating a free-plan redeem code must be rejected with 400
+    let (st_bad_plan, _, _) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/admin/redeem-codes/generate",
+        Some(adm_sess),
+        Some(json!({
+            "batch": format!("smoke-bad-{tag}"),
+            "planCode": "free",
+            "durationDays": 30,
+            "count": 1,
+            "maxUses": 1
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_plan, StatusCode::BAD_REQUEST);
+
+    let smoke_batch = format!("smoke-{tag}");
     let (st_gen, _, body_gen) = send_json(
         &admin_app,
         Method::POST,
         "/v1/admin/redeem-codes/generate",
         Some(adm_sess),
         Some(json!({
-            "batch": format!("smoke-{tag}"),
+            "batch": &smoke_batch,
             "planCode": "member",
             "durationDays": 30,
-            "count": 2,
+            "count": 3,
             "maxUses": 1
         })),
     )
@@ -815,6 +833,7 @@ async fn e2e_delta_sync_push_pull_conflict_and_summary() {
     assert_eq!(st_gen, StatusCode::OK);
     let gen_val: Value = serde_json::from_slice(&body_gen).unwrap();
     let first_code = gen_val["codes"][0].as_str().unwrap().to_string();
+    let second_code = gen_val["codes"][1].as_str().unwrap().to_string();
 
     // User redeems the generated code via POST /v1/redeem
     let (st_red, _, body_red) = send_json(
@@ -843,6 +862,77 @@ async fn e2e_delta_sync_push_pull_conflict_and_summary() {
     let ent2: EntitlementsResponse = serde_json::from_slice(&body_ent2).unwrap();
     assert_eq!(ent2.plan_code, "member");
     assert_eq!(ent2.features.max_synced_games, 20000);
+
+    // List redeem codes and verify revoke + delete lifecycle
+    let (st_list_codes, _, body_list_codes) = send_json(
+        &admin_app,
+        Method::GET,
+        &format!("/v1/admin/redeem-codes?batch={smoke_batch}"),
+        Some(adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_list_codes, StatusCode::OK);
+    let list_codes_val: Value = serde_json::from_slice(&body_list_codes).unwrap();
+    let code_rows = list_codes_val["codes"].as_array().unwrap();
+    assert_eq!(code_rows.len(), 3);
+    let used_code_id = code_rows
+        .iter()
+        .find(|c| c["usedCount"].as_i64() == Some(1))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unused_ids: Vec<String> = code_rows
+        .iter()
+        .filter(|c| c["usedCount"].as_i64() == Some(0))
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(unused_ids.len(), 2);
+
+    // Deleting an already-redeemed code must return 409 Conflict
+    let (st_del_used, _, _) = send_json(
+        &admin_app,
+        Method::DELETE,
+        &format!("/v1/admin/redeem-codes/{used_code_id}"),
+        Some(adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_del_used, StatusCode::CONFLICT);
+
+    // Revoking an unused code succeeds and blocks subsequent /v1/redeem
+    let (st_rev, _, _) = send_json(
+        &admin_app,
+        Method::POST,
+        &format!("/v1/admin/redeem-codes/{}/revoke", unused_ids[0]),
+        Some(adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_rev, StatusCode::OK);
+
+    // Deleting an unredeemed code returns 204 No Content
+    let (st_del_unused, _, _) = send_json(
+        &admin_app,
+        Method::DELETE,
+        &format!("/v1/admin/redeem-codes/{}", unused_ids[1]),
+        Some(adm_sess),
+        None,
+    )
+    .await;
+    assert_eq!(st_del_unused, StatusCode::NO_CONTENT);
+
+    // Attempting to redeem a revoked or deleted code must fail with 400
+    let (st_red2, _, _) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/redeem",
+        Some(&auth_a.tokens.access_token),
+        Some(json!({ "code": second_code })),
+    )
+    .await;
+    assert_eq!(st_red2, StatusCode::BAD_REQUEST);
 
     // Admin soft-deletes game-sync-1 and inspects audit logs
     let del_uri = format!(
