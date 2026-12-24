@@ -326,6 +326,16 @@ pub struct AdminOverviewResponse {
     pub active_users: i64,
     pub banned_users: i64,
     pub active_members: i64,
+    pub yearly_members: i64,
+    pub lifetime_members: i64,
+    pub expiring_soon_members: i64,
+    pub paid_orders_count: i64,
+    pub paid_amount_cents: i64,
+    pub paid_amount_7d_cents: i64,
+    pub awaiting_approval_orders: i64,
+    pub pending_commissions_count: i64,
+    pub pending_commissions_cents: i64,
+    pub recent_anomalies_24h: i64,
     pub active_sessions: i64,
     pub session_breakdown: AdminSessionBreakdown,
     pub online_users_15m: i64,
@@ -366,16 +376,107 @@ pub async fn get_overview(
     .fetch_one(&state.db)
     .await?;
 
-    let active_members: i64 = sqlx::query_scalar(
+    let expiring_soon_cutoff = now + chrono::Duration::days(7);
+    let member_row = sqlx::query(
         r#"
-        SELECT COUNT(DISTINCT user_id)::bigint
-        FROM entitlements
-        WHERE plan_code <> 'free' AND (ends_at IS NULL OR ends_at > $1)
+        WITH active_ent AS (
+            SELECT
+                user_id,
+                BOOL_OR(plan_code = 'member_yearly') AS has_yearly,
+                BOOL_OR(ends_at IS NULL) AS is_lifetime,
+                MAX(ends_at) AS max_ends_at
+            FROM entitlements
+            WHERE plan_code <> 'free' AND (ends_at IS NULL OR ends_at > $1)
+            GROUP BY user_id
+        )
+        SELECT
+            COUNT(*)::bigint AS active_members,
+            COUNT(*) FILTER (WHERE has_yearly)::bigint AS yearly_members,
+            COUNT(*) FILTER (WHERE is_lifetime)::bigint AS lifetime_members,
+            COUNT(*) FILTER (WHERE NOT is_lifetime AND max_ends_at <= $2)::bigint AS expiring_soon_members
+        FROM active_ent
         "#,
     )
     .bind(now)
+    .bind(expiring_soon_cutoff)
     .fetch_one(&state.db)
     .await?;
+    let active_members: i64 = member_row.get("active_members");
+    let yearly_members: i64 = member_row.get("yearly_members");
+    let lifetime_members: i64 = member_row.get("lifetime_members");
+    let expiring_soon_members: i64 = member_row.get("expiring_soon_members");
+
+    let seven_days_ago = now - chrono::Duration::days(7);
+    let billing_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'paid')::bigint AS paid_orders_count,
+            COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0)::bigint AS paid_amount_cents,
+            COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid' AND COALESCE(paid_at, created_at) >= $1), 0)::bigint AS paid_amount_7d_cents,
+            COUNT(*) FILTER (WHERE status = 'awaiting_approval')::bigint AS awaiting_approval_orders
+        FROM billing_orders
+        "#,
+    )
+    .bind(seven_days_ago)
+    .fetch_one(&state.db)
+    .await
+    .ok();
+    let paid_orders_count: i64 = billing_row
+        .as_ref()
+        .map(|r| r.get("paid_orders_count"))
+        .unwrap_or(0);
+    let paid_amount_cents: i64 = billing_row
+        .as_ref()
+        .map(|r| r.get("paid_amount_cents"))
+        .unwrap_or(0);
+    let paid_amount_7d_cents: i64 = billing_row
+        .as_ref()
+        .map(|r| r.get("paid_amount_7d_cents"))
+        .unwrap_or(0);
+    let awaiting_approval_orders: i64 = billing_row
+        .as_ref()
+        .map(|r| r.get("awaiting_approval_orders"))
+        .unwrap_or(0);
+
+    let commission_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'pending')::bigint AS pending_count,
+            COALESCE(SUM(commission_cents) FILTER (WHERE status = 'pending'), 0)::bigint AS pending_cents
+        FROM affiliate_commissions
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await
+    .ok();
+    let pending_commissions_count: i64 = commission_row
+        .as_ref()
+        .map(|r| r.get("pending_count"))
+        .unwrap_or(0);
+    let pending_commissions_cents: i64 = commission_row
+        .as_ref()
+        .map(|r| r.get("pending_cents"))
+        .unwrap_or(0);
+
+    let anomalies_24h_cutoff = now - chrono::Duration::hours(24);
+    let recent_anomalies_24h: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM audit_log
+        WHERE created_at >= $1
+          AND (
+              LOWER(action) LIKE '%failed%'
+              OR LOWER(action) LIKE '%locked%'
+              OR LOWER(action) LIKE '%brute%'
+              OR LOWER(action) LIKE '%denied%'
+              OR LOWER(action) LIKE '%invalid%'
+          )
+        "#,
+    )
+    .bind(anomalies_24h_cutoff)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
 
     let sync_row = sqlx::query(
         r#"
@@ -448,6 +549,16 @@ pub async fn get_overview(
         active_users: user_row.get("active_users"),
         banned_users: user_row.get("banned_users"),
         active_members,
+        yearly_members,
+        lifetime_members,
+        expiring_soon_members,
+        paid_orders_count,
+        paid_amount_cents,
+        paid_amount_7d_cents,
+        awaiting_approval_orders,
+        pending_commissions_count,
+        pending_commissions_cents,
+        recent_anomalies_24h,
         active_sessions: session_row.get("active_sessions"),
         session_breakdown: AdminSessionBreakdown {
             desktop: session_row.get("desktop"),
@@ -2291,7 +2402,11 @@ pub async fn delete_sync_record(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdminAuditQuery {
+    pub q: Option<String>,
+    pub category: Option<String>,
+    pub anomalies_only: Option<bool>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -2311,8 +2426,64 @@ pub struct AdminAuditRowDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminAuditListResponse {
+    pub total: i64,
+    pub anomaly_count: i64,
     pub logs: Vec<AdminAuditRowDto>,
 }
+
+const AUDIT_CATEGORY_SQL: &str = r#"
+    CASE
+        WHEN LOWER(action) LIKE '%login%'
+          OR LOWER(action) LIKE '%logout%'
+          OR LOWER(action) LIKE '%ip_locked%'
+          OR LOWER(action) LIKE '%auth%' THEN 'auth'
+        WHEN LOWER(action) LIKE '%entitlement%'
+          OR LOWER(action) LIKE '%member%' THEN 'entitlement'
+        WHEN LOWER(action) LIKE 'billing.%'
+          OR LOWER(action) LIKE 'plans.%'
+          OR LOWER(action) LIKE 'affiliates.%'
+          OR LOWER(action) LIKE 'credits.%'
+          OR LOWER(action) LIKE '%coupon%'
+          OR LOWER(action) LIKE '%sku%'
+          OR LOWER(action) LIKE '%order%'
+          OR LOWER(action) LIKE '%commission%' THEN 'billing'
+        WHEN LOWER(action) LIKE '%ban%'
+          OR LOWER(action) LIKE '%session%'
+          OR LOWER(action) LIKE '%kick%' THEN 'risk'
+        WHEN LOWER(action) LIKE '%redeem%'
+          OR LOWER(action) LIKE '%code%' THEN 'redeem'
+        WHEN LOWER(action) LIKE 'messages.%'
+          OR LOWER(action) LIKE '%campaign%'
+          OR LOWER(action) LIKE '%reminder%'
+          OR LOWER(action) LIKE '%direct_sent%' THEN 'messages'
+        WHEN LOWER(action) LIKE '%content%'
+          OR LOWER(action) LIKE '%pack%'
+          OR LOWER(action) LIKE '%puzzle%'
+          OR LOWER(action) LIKE '%daily_puzzle%' THEN 'content'
+        ELSE 'sync'
+    END
+"#;
+
+const AUDIT_RISK_SQL: &str = r#"
+    (
+        LOWER(action) LIKE '%failed%'
+        OR LOWER(action) LIKE '%locked%'
+        OR LOWER(action) LIKE '%brute%'
+        OR LOWER(action) LIKE '%denied%'
+        OR LOWER(action) LIKE '%invalid%'
+        OR (
+            NOT (LOWER(action) LIKE '%unban%' OR LOWER(action) LIKE '%soft_delet%')
+            AND (
+                LOWER(action) LIKE '%ban%'
+                OR LOWER(action) LIKE '%revoke%'
+                OR LOWER(action) LIKE '%hard_delete%'
+                OR LOWER(action) LIKE '%kick%'
+                OR LOWER(action) LIKE '%logout_all%'
+                OR LOWER(action) LIKE '%deleted%'
+            )
+        )
+    )
+"#;
 
 pub async fn list_audit_logs(
     State(state): State<AppState>,
@@ -2322,19 +2493,72 @@ pub async fn list_audit_logs(
     let _ip = verify_admin_request(&state, &headers).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
+    let q_trimmed = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let q_pattern = q_trimmed.as_ref().map(|s| format!("%{}%", s));
+    let category_filter = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(|s| s.to_lowercase());
+    let anomalies_only = query.anomalies_only.unwrap_or(false);
 
-    let rows = sqlx::query(
+    let where_sql = format!(
+        r#"
+        WHERE ($1::text IS NULL
+               OR action ILIKE $1
+               OR actor ILIKE $1
+               OR COALESCE(user_id::text, '') ILIKE $1
+               OR COALESCE(HOST(ip), '') ILIKE $1
+               OR COALESCE(detail::text, '') ILIKE $1
+               OR ($2::text IS NOT NULL AND id::text = $2))
+          AND ($3::text IS NULL OR ({cat_sql}) = $3)
+          AND (NOT $4::bool OR {risk_sql})
+        "#,
+        cat_sql = AUDIT_CATEGORY_SQL,
+        risk_sql = AUDIT_RISK_SQL,
+    );
+
+    let count_sql = format!("SELECT COUNT(*)::bigint FROM audit_log {where_sql}");
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(q_pattern.as_deref())
+        .bind(q_trimmed.as_deref())
+        .bind(category_filter.as_deref())
+        .bind(anomalies_only)
+        .fetch_one(&state.db)
+        .await?;
+
+    let anomaly_sql = format!(
+        "SELECT COUNT(*)::bigint FROM audit_log WHERE {risk_sql}",
+        risk_sql = AUDIT_RISK_SQL,
+    );
+    let anomaly_count: i64 = sqlx::query_scalar(&anomaly_sql)
+        .fetch_one(&state.db)
+        .await?;
+
+    let select_sql = format!(
         r#"
         SELECT id, user_id, actor, action, detail, HOST(ip) AS ip_str, created_at
         FROM audit_log
+        {where_sql}
         ORDER BY id DESC
-        LIMIT $1 OFFSET $2
-        "#,
-    )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await?;
+        LIMIT $5 OFFSET $6
+        "#
+    );
+    let rows = sqlx::query(&select_sql)
+        .bind(q_pattern.as_deref())
+        .bind(q_trimmed.as_deref())
+        .bind(category_filter.as_deref())
+        .bind(anomalies_only)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db)
+        .await?;
 
     let logs = rows
         .into_iter()
@@ -2352,7 +2576,11 @@ pub async fn list_audit_logs(
         })
         .collect();
 
-    Ok(Json(AdminAuditListResponse { logs }))
+    Ok(Json(AdminAuditListResponse {
+        total,
+        anomaly_count,
+        logs,
+    }))
 }
 
 // ============================================================================
