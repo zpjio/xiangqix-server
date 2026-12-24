@@ -12,7 +12,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::routes::admin::verify_admin_request;
+use crate::routes::admin::{verify_admin_request, write_audit_log};
 use crate::services::ai_gateway::{decrypt_api_key, encrypt_api_key, mask_api_key};
 use crate::state::AppState;
 
@@ -70,12 +70,23 @@ pub struct UpsertAiProviderRequest {
     pub timeout_sec: Option<i32>,
 }
 
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAiRouteRequest {
-    pub provider_id: Option<String>,
+    /// 未传保持原值；传 null 或空串显式解绑
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub provider_id: Option<Option<String>>,
     pub model_name: Option<String>,
-    pub fallback_provider_id: Option<String>,
+    /// 未传保持原值；传 null 或空串显式解绑
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub fallback_provider_id: Option<Option<String>>,
     pub fallback_model_name: Option<String>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<i32>,
@@ -87,8 +98,13 @@ pub struct UpdateAiRouteRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiUsageQuery {
     pub days: Option<i64>,
+    pub status: Option<String>,
+    pub task_key: Option<String>,
+    pub engine: Option<String>,
+    pub limit: Option<i64>,
 }
 
 pub async fn get_ai_config(
@@ -205,6 +221,7 @@ pub async fn upsert_ai_provider(
         Some(raw) if !raw.is_empty() => (Some(encrypt_api_key(raw, seed)), Some(mask_api_key(raw))),
         _ => (None, None),
     };
+    let key_updated = new_key_enc.is_some();
 
     let row = sqlx::query(
         r#"
@@ -231,11 +248,21 @@ pub async fn upsert_ai_provider(
     .fetch_one(&state.db)
     .await?;
 
-    let _ = sqlx::query(
-        "INSERT INTO audit_log (actor, action, detail) VALUES ('admin', 'admin.ai_provider_upsert', $1)",
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin.ai_provider_upsert",
+        &ip,
+        json!({
+            "id": clean_id,
+            "name": name,
+            "baseUrl": base_url,
+            "enabled": enabled,
+            "timeoutSec": timeout_sec,
+            "keyUpdated": key_updated,
+        }),
     )
-    .bind(json!({ "id": clean_id, "name": name, "baseUrl": base_url, "enabled": enabled, "ip": ip }))
-    .execute(&state.db)
     .await;
 
     let key_enc: String = row.get("api_key_enc");
@@ -259,15 +286,35 @@ pub async fn delete_ai_provider(
 ) -> Result<StatusCode, ApiError> {
     let ip = verify_admin_request(&state, &headers).await?;
     let clean_id = id.trim();
-    sqlx::query("DELETE FROM ai_providers WHERE id = $1")
+    let unbound_routes: Vec<String> = sqlx::query_scalar(
+        "SELECT task_key FROM ai_task_routes WHERE provider_id = $1 OR fallback_provider_id = $1 ORDER BY task_key ASC",
+    )
+    .bind(clean_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let res = sqlx::query("DELETE FROM ai_providers WHERE id = $1")
         .bind(clean_id)
         .execute(&state.db)
         .await?;
-    let _ = sqlx::query(
-        "INSERT INTO audit_log (actor, action, detail) VALUES ('admin', 'admin.ai_provider_delete', $1)",
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(
+            "provider_not_found",
+            "未找到对应供应商",
+        ));
+    }
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin.ai_provider_delete",
+        &ip,
+        json!({
+            "id": clean_id,
+            "unboundRoutes": unbound_routes,
+        }),
     )
-    .bind(json!({ "id": clean_id, "ip": ip }))
-    .execute(&state.db)
     .await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -342,29 +389,34 @@ pub async fn update_ai_route(
     let ip = verify_admin_request(&state, &headers).await?;
     let clean_key = task_key.trim();
 
+    let update_provider_id = req.provider_id.is_some();
     let clean_provider_id = req
         .provider_id
+        .flatten()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let update_fallback_id = req.fallback_provider_id.is_some();
     let clean_fallback_id = req
         .fallback_provider_id
+        .flatten()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     let row = sqlx::query(
         r#"
         UPDATE ai_task_routes
-        SET provider_id = $2,
-            model_name = COALESCE($3, model_name),
-            fallback_provider_id = $4,
-            fallback_model_name = COALESCE($5, fallback_model_name),
-            temperature = COALESCE($6, temperature),
-            max_tokens = COALESCE($7, max_tokens),
-            input_price_per_1m_fen = COALESCE($8, input_price_per_1m_fen),
-            output_price_per_1m_fen = COALESCE($9, output_price_per_1m_fen),
-            daily_budget_fen = COALESCE($10, daily_budget_fen),
-            local_onnx_min_confidence = COALESCE($11, local_onnx_min_confidence),
-            enabled = COALESCE($12, enabled),
+        SET provider_id = CASE WHEN $2 THEN $3 ELSE provider_id END,
+            model_name = COALESCE($4, model_name),
+            fallback_provider_id = CASE WHEN $5 THEN $6 ELSE fallback_provider_id END,
+            fallback_model_name = COALESCE($7, fallback_model_name),
+            temperature = COALESCE($8, temperature),
+            max_tokens = COALESCE($9, max_tokens),
+            input_price_per_1m_fen = COALESCE($10, input_price_per_1m_fen),
+            output_price_per_1m_fen = COALESCE($11, output_price_per_1m_fen),
+            daily_budget_fen = COALESCE($12, daily_budget_fen),
+            local_onnx_min_confidence = COALESCE($13, local_onnx_min_confidence),
+            enabled = COALESCE($14, enabled),
             updated_at = now()
         WHERE task_key = $1
         RETURNING task_key, display_name, provider_id, model_name,
@@ -374,8 +426,10 @@ pub async fn update_ai_route(
         "#,
     )
     .bind(clean_key)
+    .bind(update_provider_id)
     .bind(clean_provider_id)
     .bind(req.model_name.map(|s| s.trim().to_string()))
+    .bind(update_fallback_id)
     .bind(clean_fallback_id)
     .bind(req.fallback_model_name.map(|s| s.trim().to_string()))
     .bind(req.temperature.map(|t| t.clamp(0.0, 2.0)))
@@ -395,11 +449,27 @@ pub async fn update_ai_route(
         ));
     };
 
-    let _ = sqlx::query(
-        "INSERT INTO audit_log (actor, action, detail) VALUES ('admin', 'admin.ai_route_update', $1)",
+    let result_provider_id: Option<String> = r.get("provider_id");
+    let result_model_name: String = r.get("model_name");
+    let result_fallback_id: Option<String> = r.get("fallback_provider_id");
+    let result_daily_budget_fen: i32 = r.get("daily_budget_fen");
+    let result_enabled: bool = r.get("enabled");
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "admin.ai_route_update",
+        &ip,
+        json!({
+            "taskKey": clean_key,
+            "enabled": result_enabled,
+            "providerId": result_provider_id,
+            "modelName": result_model_name,
+            "fallbackProviderId": result_fallback_id,
+            "dailyBudgetFen": result_daily_budget_fen,
+        }),
     )
-    .bind(json!({ "taskKey": clean_key, "ip": ip }))
-    .execute(&state.db)
     .await;
 
     let updated_at: DateTime<Utc> = r.get("updated_at");
@@ -497,8 +567,10 @@ pub async fn get_ai_usage(
             task_key,
             COUNT(*)::bigint AS calls,
             COUNT(*) FILTER (WHERE engine_used = 'local_onnx')::bigint AS local_calls,
+            COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_calls,
             COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-            COALESCE(SUM(cost_fen), 0)::double precision AS cost_fen
+            COALESCE(SUM(cost_fen), 0)::double precision AS cost_fen,
+            COALESCE(AVG(latency_ms), 0)::double precision AS avg_latency_ms
         FROM ai_usage_logs
         WHERE created_at >= $1
         GROUP BY task_key
@@ -517,11 +589,33 @@ pub async fn get_ai_usage(
                 "taskKey": r.get::<String, _>("task_key"),
                 "calls": r.get::<i64, _>("calls"),
                 "localCalls": r.get::<i64, _>("local_calls"),
+                "errorCalls": r.get::<i64, _>("error_calls"),
                 "totalTokens": r.get::<i64, _>("total_tokens"),
                 "costYuan": (cost_fen / 100.0 * 10000.0).round() / 10000.0,
+                "avgLatencyMs": (r.get::<f64, _>("avg_latency_ms")).round(),
             })
         })
         .collect();
+
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(str::to_ascii_lowercase);
+    let task_filter = q
+        .task_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(str::to_string);
+    let engine_filter = q
+        .engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(str::to_ascii_lowercase);
+    let log_limit = q.limit.unwrap_or(50).clamp(1, 200);
 
     let recent_rows = sqlx::query(
         r#"
@@ -529,10 +623,19 @@ pub async fn get_ai_usage(
                prompt_tokens, completion_tokens, total_tokens, cost_fen,
                latency_ms, cache_hit, status, error_code, created_at
         FROM ai_usage_logs
+        WHERE created_at >= $1
+          AND ($2::text IS NULL OR ($2 = 'error' AND status <> 'ok') OR ($2 = 'ok' AND status = 'ok'))
+          AND ($3::text IS NULL OR task_key = $3)
+          AND ($4::text IS NULL OR ($4 = 'local' AND engine_used = 'local_onnx') OR ($4 = 'cloud' AND engine_used <> 'local_onnx'))
         ORDER BY id DESC
-        LIMIT 30
+        LIMIT $5
         "#,
     )
+    .bind(since)
+    .bind(status_filter)
+    .bind(task_filter)
+    .bind(engine_filter)
+    .bind(log_limit)
     .fetch_all(&state.db)
     .await?;
 
