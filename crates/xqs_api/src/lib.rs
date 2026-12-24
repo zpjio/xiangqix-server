@@ -513,7 +513,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/admin/messages/campaigns/{campaign_id}",
-            axum::routing::patch(routes::admin::admin_patch_campaign),
+            axum::routing::patch(routes::admin::admin_patch_campaign)
+                .delete(routes::admin::admin_delete_campaign),
         )
         .route(
             "/v1/admin/content/packs",

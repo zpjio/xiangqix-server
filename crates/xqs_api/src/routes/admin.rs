@@ -4357,7 +4357,12 @@ pub async fn admin_list_messages(
 ) -> Result<Json<Value>, ApiError> {
     let _ip = verify_admin_request(&state, &headers).await?;
     let campaigns = crate::services::messages::admin_list_campaigns(&state.db).await?;
-    Ok(Json(json!({ "campaigns": campaigns })))
+    let direct_messages =
+        crate::services::messages::admin_list_direct_messages(&state.db, 100).await?;
+    Ok(Json(json!({
+        "campaigns": campaigns,
+        "directMessages": direct_messages,
+    })))
 }
 
 pub async fn admin_broadcast_message(
@@ -4425,6 +4430,25 @@ pub async fn admin_patch_campaign(
         "messages.campaign_toggled",
         &ip,
         json!({ "campaignId": campaign_id, "active": req.active }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn admin_delete_campaign(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(campaign_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    let title = crate::services::messages::admin_delete_campaign(&state.db, campaign_id).await?;
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "messages.campaign_deleted",
+        &ip,
+        json!({ "campaignId": campaign_id, "title": title }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)

@@ -942,6 +942,78 @@ pub async fn admin_set_campaign_active(
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AdminDirectMessageDto {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub user_nickname: String,
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    pub platforms: Vec<String>,
+    pub action_type: String,
+    pub action_label: Option<String>,
+    pub action_target: Option<String>,
+    pub dedupe_key: Option<String>,
+    pub read_at: Option<i64>,
+    pub created_at: i64,
+}
+
+pub async fn admin_list_direct_messages(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<AdminDirectMessageDto>, ApiError> {
+    let safe_limit = limit.clamp(1, 200);
+    let rows = sqlx::query(
+        r#"
+        SELECT m.id, m.user_id, u.nickname AS user_nickname, m.category, m.title, m.body,
+               m.platforms, m.action_type, m.action_label, m.action_target,
+               m.dedupe_key, m.read_at, m.created_at
+        FROM user_messages m
+        JOIN users u ON u.id = m.user_id
+        WHERE m.deleted_at IS NULL
+        ORDER BY m.created_at DESC
+        LIMIT $1
+        "#,
+    )
+    .bind(safe_limit)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let read_at: Option<DateTime<Utc>> = row.get("read_at");
+            let created_at: DateTime<Utc> = row.get("created_at");
+            AdminDirectMessageDto {
+                id: row.get("id"),
+                user_id: row.get("user_id"),
+                user_nickname: row.get("user_nickname"),
+                category: row.get("category"),
+                title: row.get("title"),
+                body: row.get("body"),
+                platforms: row.get("platforms"),
+                action_type: row.get("action_type"),
+                action_label: row.get("action_label"),
+                action_target: row.get("action_target"),
+                dedupe_key: row.get("dedupe_key"),
+                read_at: read_at.map(|dt| dt.timestamp_millis()),
+                created_at: created_at.timestamp_millis(),
+            }
+        })
+        .collect())
+}
+
+pub async fn admin_delete_campaign(pool: &PgPool, id: Uuid) -> Result<String, ApiError> {
+    let title: Option<String> =
+        sqlx::query_scalar("DELETE FROM inbox_campaigns WHERE id = $1 RETURNING title")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    title.ok_or_else(|| ApiError::not_found("campaign_not_found", "消息公告不存在"))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExpiryReminderRunStats {
     pub scanned_users: u32,
     pub sent_messages: u32,
