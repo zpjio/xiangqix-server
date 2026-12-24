@@ -2143,7 +2143,9 @@ pub async fn batch_action_redeem_codes(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminSyncRecordsQuery {
-    pub user_id: Option<Uuid>,
+    /// 兼容精确 UUID 或昵称/实体ID/设备ID 关键字检索
+    pub user_id: Option<String>,
+    pub q: Option<String>,
     pub entity_type: Option<String>,
     pub include_deleted: Option<bool>,
     pub limit: Option<i64>,
@@ -2189,18 +2191,52 @@ pub async fn list_sync_records(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
 
+    let raw_user = query
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_q = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (exact_user_id, search_q) = match (raw_user, raw_q) {
+        (Some(u), q) => match Uuid::parse_str(u) {
+            Ok(uid) => (Some(uid), q.map(str::to_string)),
+            Err(_) => (None, Some(q.unwrap_or(u).to_string())),
+        },
+        (None, Some(q)) => match Uuid::parse_str(q) {
+            Ok(uid) => (Some(uid), None),
+            Err(_) => (None, Some(q.to_string())),
+        },
+        (None, None) => (None, None),
+    };
+    let like_pattern = search_q.as_deref().map(|s| {
+        format!(
+            "%{}%",
+            s.replace('\\', "\\\\")
+                .replace('%', r"\%")
+                .replace('_', r"\_")
+        )
+    });
+
     let total: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*)::bigint
         FROM sync_records sr
+        JOIN users u ON u.id = sr.user_id
         WHERE ($1::uuid IS NULL OR sr.user_id = $1)
           AND ($2::text IS NULL OR sr.entity_type = $2)
           AND ($3::bool OR NOT sr.deleted)
+          AND (
+              $4::text IS NULL
+              OR u.nickname ILIKE $4 ESCAPE ''
+              OR sr.entity_id ILIKE $4 ESCAPE ''
+              OR sr.device_id ILIKE $4 ESCAPE ''
+          )
         "#,
     )
-    .bind(query.user_id)
+    .bind(exact_user_id)
     .bind(entity_type)
     .bind(include_deleted)
+    .bind(like_pattern.as_deref())
     .fetch_one(&state.db)
     .await?;
 
@@ -2229,13 +2265,20 @@ pub async fn list_sync_records(
         WHERE ($1::uuid IS NULL OR sr.user_id = $1)
           AND ($2::text IS NULL OR sr.entity_type = $2)
           AND ($3::bool OR NOT sr.deleted)
+          AND (
+              $4::text IS NULL
+              OR u.nickname ILIKE $4 ESCAPE ''
+              OR sr.entity_id ILIKE $4 ESCAPE ''
+              OR sr.device_id ILIKE $4 ESCAPE ''
+          )
         ORDER BY sr.updated_at DESC
-        LIMIT $4 OFFSET $5
+        LIMIT $5 OFFSET $6
         "#,
     )
-    .bind(query.user_id)
+    .bind(exact_user_id)
     .bind(entity_type)
     .bind(include_deleted)
+    .bind(like_pattern.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
