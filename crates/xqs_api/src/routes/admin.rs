@@ -93,7 +93,7 @@ pub(crate) fn enforce_access_mode<'a>(
     Ok((admin_token, ip))
 }
 
-async fn write_audit_log(
+pub(crate) async fn write_audit_log(
     pool: &PgPool,
     user_id: Option<Uuid>,
     actor: &str,

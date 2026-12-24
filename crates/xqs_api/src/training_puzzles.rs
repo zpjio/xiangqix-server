@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::Row;
 use utoipa::ToSchema;
 use xq_sync_proto::ProblemDetails;
@@ -134,7 +134,28 @@ fn client_meets_min_version(client: Option<&str>, min_required: Option<&str>) ->
     }
 }
 
-async fn require_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first.to_string();
+        }
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = xri.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+async fn require_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+    let ip = extract_client_ip(headers);
     let token = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -161,7 +182,7 @@ async fn require_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(),
             .map_err(|e| ApiError::internal(e.to_string()))?
             .is_some();
         if exists {
-            return Ok(());
+            return Ok(ip);
         }
         return Err(ApiError::unauthorized(
             "admin_session_expired",
@@ -171,7 +192,7 @@ async fn require_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(),
 
     if let Some(configured) = state.config.admin_token.as_deref() {
         if !configured.is_empty() && sha256_hex(token) == sha256_hex(configured) {
-            return Ok(());
+            return Ok(ip);
         }
     }
 
@@ -428,7 +449,7 @@ pub async fn admin_upsert_training_puzzle(
     headers: HeaderMap,
     Json(req): Json<UpsertTrainingPuzzleRequest>,
 ) -> Result<Json<TrainingPuzzleDto>, ApiError> {
-    require_admin_auth(&state, &headers).await?;
+    let ip = require_admin_auth(&state, &headers).await?;
     validate_upsert_request(&req).map_err(|(code, msg)| ApiError::bad_request(code, msg))?;
 
     let sol_json =
@@ -476,7 +497,23 @@ pub async fn admin_upsert_training_puzzle(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    Ok(Json(row_to_dto(&row)?))
+    let dto = row_to_dto(&row)?;
+    crate::routes::admin::write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "content.training_puzzle_upserted",
+        &ip,
+        json!({
+            "itemKey": dto.item_key,
+            "kind": dto.kind,
+            "title": dto.title,
+            "accessTier": dto.access_tier,
+            "isActive": dto.is_active,
+        }),
+    )
+    .await;
+    Ok(Json(dto))
 }
 
 #[utoipa::path(
@@ -495,7 +532,7 @@ pub async fn admin_import_training_puzzles(
     headers: HeaderMap,
     Json(req): Json<BatchImportTrainingPuzzlesRequest>,
 ) -> Result<Json<BatchImportTrainingPuzzlesResponse>, ApiError> {
-    require_admin_auth(&state, &headers).await?;
+    let ip = require_admin_auth(&state, &headers).await?;
     if req.items.is_empty() || req.items.len() > 200 {
         return Err(ApiError::bad_request(
             "invalid_batch_size",
@@ -567,18 +604,40 @@ pub async fn admin_import_training_puzzles(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
+    crate::routes::admin::write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "content.training_puzzles_imported",
+        &ip,
+        json!({
+            "imported": req.items.len(),
+            "latestVersion": latest_version,
+        }),
+    )
+    .await;
+
     Ok(Json(BatchImportTrainingPuzzlesResponse {
         imported: req.items.len(),
         latest_version,
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeleteTrainingPuzzleQuery {
+    pub hard: Option<bool>,
+}
+
 #[utoipa::path(
     delete,
     path = "/v1/admin/content/training-puzzles/{item_key}",
     tag = "Admin",
+    params(
+        ("item_key" = String, Path, description = "Training puzzle item key"),
+        ("hard" = Option<bool>, Query, description = "Physical hard delete when true; defaults to soft-delete tombstone")
+    ),
     responses(
-        (status = 204, description = "Soft-deleted training puzzle tombstone recorded"),
+        (status = 204, description = "Deleted or soft-deleted training puzzle"),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 404, description = "Item not found", body = ProblemDetails)
     )
@@ -587,28 +646,60 @@ pub async fn admin_delete_training_puzzle(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(item_key): Path<String>,
+    Query(query): Query<DeleteTrainingPuzzleQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_auth(&state, &headers).await?;
-    let res = sqlx::query(
-        r#"
-        UPDATE training_puzzles
-        SET is_active = FALSE,
-            version = nextval('training_puzzles_version_seq'),
-            updated_at = NOW()
-        WHERE item_key = $1
-        "#,
-    )
-    .bind(item_key.trim())
-    .execute(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let ip = require_admin_auth(&state, &headers).await?;
+    let hard = query.hard.unwrap_or(false);
+    let trimmed_key = item_key.trim();
 
-    if res.rows_affected() == 0 {
+    let title: Option<String> = if hard {
+        sqlx::query_scalar("DELETE FROM training_puzzles WHERE item_key = $1 RETURNING title")
+            .bind(trimmed_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            UPDATE training_puzzles
+            SET is_active = FALSE,
+                version = nextval('training_puzzles_version_seq'),
+                updated_at = NOW()
+            WHERE item_key = $1
+            RETURNING title
+            "#,
+        )
+        .bind(trimmed_key)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    };
+
+    let Some(title) = title else {
         return Err(ApiError::not_found(
             "training_puzzle_not_found",
             "未找到指定训练题",
         ));
-    }
+    };
+
+    crate::routes::admin::write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        if hard {
+            "content.training_puzzle_deleted"
+        } else {
+            "content.training_puzzle_deactivated"
+        },
+        &ip,
+        json!({
+            "itemKey": trimmed_key,
+            "title": title,
+            "hard": hard,
+        }),
+    )
+    .await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -3087,17 +3087,27 @@
         "operationId": "admin_delete_training_puzzle",
         "parameters": [
           {
+            "description": "Training puzzle item key",
             "in": "path",
             "name": "item_key",
             "required": true,
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Physical hard delete when true; defaults to soft-delete tombstone",
+            "in": "query",
+            "name": "hard",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
           "204": {
-            "description": "Soft-deleted training puzzle tombstone recorded"
+            "description": "Deleted or soft-deleted training puzzle"
           },
           "401": {
             "content": {
