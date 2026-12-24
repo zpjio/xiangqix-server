@@ -441,7 +441,42 @@ pub async fn redeem_code(
     };
 
     let base_start = current_max_end.unwrap_or(now);
-    let ends_at = base_start + Duration::days(i64::from(duration_days.max(1)));
+    // Cross-tier upgrade carryover: when upgrading from paid `member` to `member_yearly`,
+    // convert remaining un-overlapped `member` days (50% fair upgrade ratio, min 1 day)
+    // onto the new `member_yearly` period and cap superseded `member` grants, matching billing.rs.
+    let mut upgrade_bonus_days: i64 = 0;
+    if plan_code == "member_yearly" {
+        let prev_member_max_end: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT MAX(ends_at)
+            FROM entitlements
+            WHERE user_id = $1 AND plan_code = 'member' AND source != 'trial' AND ends_at > $2
+            "#,
+        )
+        .bind(auth.user_id)
+        .bind(base_start)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(prev_end) = prev_member_max_end {
+            let rem_hours = (prev_end - base_start).num_hours();
+            if rem_hours > 0 {
+                let rem_days = (rem_hours + 23) / 24;
+                upgrade_bonus_days = ((rem_days + 1) / 2).max(1);
+                sqlx::query(
+                    r#"
+                    UPDATE entitlements
+                    SET ends_at = $2
+                    WHERE user_id = $1 AND plan_code = 'member' AND ends_at > $2
+                    "#,
+                )
+                .bind(auth.user_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+    let ends_at = base_start + Duration::days(i64::from(duration_days.max(1)) + upgrade_bonus_days);
 
     let entitlement_id: Uuid = sqlx::query_scalar(
         r#"
@@ -488,6 +523,7 @@ pub async fn redeem_code(
         "batch": batch,
         "planCode": plan_code,
         "durationDays": duration_days,
+        "upgradeBonusDays": upgrade_bonus_days,
         "endsAt": ends_at.timestamp_millis(),
     }))
     .execute(&mut *tx)

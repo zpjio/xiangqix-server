@@ -934,6 +934,45 @@ async fn e2e_delta_sync_push_pull_conflict_and_summary() {
     .await;
     assert_eq!(st_red2, StatusCode::BAD_REQUEST);
 
+    // Cross-tier upgrade carryover: user currently has ~30d `member`; redeeming a 365d
+    // `member_yearly` code should convert remaining `member` days at 50% (+15d => ~380d).
+    let (st_gen_yr, _, body_gen_yr) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/admin/redeem-codes/generate",
+        Some(adm_sess),
+        Some(json!({
+            "batch": format!("smoke-yr-{tag}"),
+            "planCode": "member_yearly",
+            "durationDays": 365,
+            "count": 1,
+            "maxUses": 1
+        })),
+    )
+    .await;
+    assert_eq!(st_gen_yr, StatusCode::OK);
+    let yr_val: Value = serde_json::from_slice(&body_gen_yr).unwrap();
+    let yr_code = yr_val["codes"][0].as_str().unwrap().to_string();
+
+    let before_upgrade_ms = chrono::Utc::now().timestamp_millis();
+    let (st_red_yr, _, body_red_yr) = send_json(
+        &admin_app,
+        Method::POST,
+        "/v1/redeem",
+        Some(&auth_a.tokens.access_token),
+        Some(json!({ "code": yr_code })),
+    )
+    .await;
+    assert_eq!(st_red_yr, StatusCode::OK);
+    let red_yr_val: Value = serde_json::from_slice(&body_red_yr).unwrap();
+    assert_eq!(red_yr_val["planCode"], json!("member_yearly"));
+    let yr_exp_ms = red_yr_val["expiresAt"].as_i64().unwrap();
+    let total_days = (yr_exp_ms - before_upgrade_ms) / 86_400_000;
+    assert!(
+        (378..=382).contains(&total_days),
+        "expected ~380 days (365 + 50% of 30d), got {total_days}"
+    );
+
     // Admin soft-deletes game-sync-1 and inspects audit logs
     let del_uri = format!(
         "/v1/admin/sync-records/{}/game/game-sync-1?hard=false",
