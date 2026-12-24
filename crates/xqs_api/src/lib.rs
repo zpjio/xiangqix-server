@@ -361,6 +361,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::vision_feedback::admin_notify_vision_feedback),
         )
         .route(
+            "/v1/admin/vision/feedback/batch-update",
+            post(routes::vision_feedback::admin_batch_update_vision_feedback),
+        )
+        .route(
             "/v1/admin/vision/feedback/{id}",
             axum::routing::patch(routes::vision_feedback::admin_update_vision_feedback),
         )

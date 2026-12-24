@@ -15,7 +15,7 @@ use xq_sync_proto::{MessageActionType, MessageCategory};
 
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
-use crate::routes::admin::verify_admin_request;
+use crate::routes::admin::{verify_admin_request, write_audit_log};
 use crate::services::ai_gateway::shanghai_day_key;
 use crate::services::messages::{insert_direct_message_tx, DirectMessageInsert};
 use crate::state::AppState;
@@ -144,8 +144,17 @@ pub struct AdminNotifyFeedbackResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AdminBatchUpdateFeedbackRequest {
+    pub ids: Vec<Uuid>,
+    pub status: Option<String>,
+    pub fixed_in_model_version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdminExportFeedbackQuery {
     pub status: Option<String>,
+    pub app_name: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -516,7 +525,7 @@ pub async fn admin_update_vision_feedback(
     Path(id): Path<Uuid>,
     Json(req): Json<AdminUpdateFeedbackRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _ip = verify_admin_request(&state, &headers).await?;
+    let ip = verify_admin_request(&state, &headers).await?;
     let next_status = match req.status.as_deref() {
         Some(raw) => Some(
             normalize_status(raw)
@@ -552,7 +561,91 @@ pub async fn admin_update_vision_feedback(
         return Err(ApiError::not_found("not_found", "未找到该反馈样本"));
     }
 
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "vision_feedback.updated",
+        &ip,
+        serde_json::json!({
+            "id": id,
+            "status": next_status,
+            "fixedInModelVersion": fixed_ver,
+            "markNotified": mark_notified,
+        }),
+    )
+    .await;
+
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+pub async fn admin_batch_update_vision_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminBatchUpdateFeedbackRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ip = verify_admin_request(&state, &headers).await?;
+    if req.ids.is_empty() || req.ids.len() > 200 {
+        return Err(ApiError::bad_request(
+            "invalid_batch_size",
+            "单次批量操作样本数量需在 1–200 之间",
+        ));
+    }
+    let next_status = match req.status.as_deref() {
+        Some(raw) => Some(
+            normalize_status(raw)
+                .ok_or_else(|| ApiError::bad_request("invalid_status", "无效的样本状态"))?,
+        ),
+        None => None,
+    };
+    let fixed_ver = req
+        .fixed_in_model_version
+        .as_deref()
+        .map(|s| sanitize_text(s, 64))
+        .filter(|s| !s.is_empty());
+    if next_status.is_none() && fixed_ver.is_none() {
+        return Err(ApiError::bad_request(
+            "empty_update",
+            "请至少指定要更新的状态或修复版本号",
+        ));
+    }
+
+    let res = sqlx::query(
+        "UPDATE vision_feedback_samples
+         SET status = COALESCE($2, status),
+             fixed_in_model_version = COALESCE($3, fixed_in_model_version)
+         WHERE id = ANY($1)",
+    )
+    .bind(&req.ids)
+    .bind(next_status)
+    .bind(fixed_ver.as_deref())
+    .execute(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = ?e, "batch update vision_feedback_samples failed");
+        ApiError::internal("batch update vision_feedback_samples failed")
+    })?;
+
+    let updated = res.rows_affected();
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "vision_feedback.batch_updated",
+        &ip,
+        serde_json::json!({
+            "requestedCount": req.ids.len(),
+            "updatedCount": updated,
+            "status": next_status,
+            "fixedInModelVersion": fixed_ver,
+        }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "updatedCount": updated,
+    })))
 }
 
 pub async fn admin_export_vision_feedback(
@@ -560,9 +653,14 @@ pub async fn admin_export_vision_feedback(
     headers: HeaderMap,
     Query(q): Query<AdminExportFeedbackQuery>,
 ) -> Result<Response, ApiError> {
-    let _ip = verify_admin_request(&state, &headers).await?;
+    let ip = verify_admin_request(&state, &headers).await?;
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     let status_filter = q.status.as_deref().and_then(normalize_status);
+    let app_filter = q
+        .app_name
+        .as_deref()
+        .map(|s| sanitize_text(s, 80))
+        .filter(|s| !s.is_empty());
 
     let rows = sqlx::query(
         "SELECT id, user_id, source, app_name, image_sha256, oss_key, image_bytes,
@@ -570,10 +668,12 @@ pub async fn admin_export_vision_feedback(
                 platform, app_version, note, status, fixed_in_model_version, notified_at, created_at
          FROM vision_feedback_samples
          WHERE ($1::TEXT IS NULL OR status = $1)
+           AND ($2::TEXT IS NULL OR app_name = $2)
          ORDER BY created_at DESC
-         LIMIT $2",
+         LIMIT $3",
     )
     .bind(status_filter)
+    .bind(app_filter.as_deref())
     .bind(limit)
     .fetch_all(&state.db)
     .await
@@ -581,6 +681,22 @@ pub async fn admin_export_vision_feedback(
         tracing::error!(error = ?e, "export vision_feedback_samples failed");
         ApiError::internal("export vision_feedback_samples failed")
     })?;
+
+    let export_count = rows.len();
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "vision_feedback.exported",
+        &ip,
+        serde_json::json!({
+            "count": export_count,
+            "status": status_filter,
+            "appName": app_filter,
+            "limit": limit,
+        }),
+    )
+    .await;
 
     let mut out = String::new();
     for r in rows {
@@ -697,7 +813,7 @@ pub async fn admin_notify_vision_feedback(
     headers: HeaderMap,
     Json(req): Json<AdminNotifyFeedbackRequest>,
 ) -> Result<Json<AdminNotifyFeedbackResponse>, ApiError> {
-    let _ip = verify_admin_request(&state, &headers).await?;
+    let ip = verify_admin_request(&state, &headers).await?;
     let model_version = sanitize_text(&req.model_version, 64);
     if model_version.is_empty() {
         return Err(ApiError::bad_request(
@@ -814,6 +930,21 @@ pub async fn admin_notify_vision_feedback(
         tracing::error!(error = ?e, "commit notify tx failed");
         ApiError::internal("commit notify tx failed")
     })?;
+
+    write_audit_log(
+        &state.db,
+        None,
+        "admin",
+        "vision_feedback.notified",
+        &ip,
+        serde_json::json!({
+            "modelVersion": model_version,
+            "appName": app_filter,
+            "notifiedUsers": user_ids.len(),
+            "updatedSamples": sample_ids.len(),
+        }),
+    )
+    .await;
 
     Ok(Json(AdminNotifyFeedbackResponse {
         ok: true,
