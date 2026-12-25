@@ -134,7 +134,7 @@ pub async fn notify_membership_activated(
         ""
     };
     let body = format!(
-        "感谢您的支持！已通过{source_label}为您开通 {plan_title}（{expiry_text}）。{auto_play_tip}5,000 局云同步棋谱、5 台设备、整局复盘同步与 Pro 专业谱库已同步至您的桌面端与移动端。"
+        "感谢您的支持！已通过{source_label}为您开通 {plan_title}（{expiry_text}）。{auto_play_tip}5,000 局云同步棋谱、5 台设备、手机/小程序免积分复盘支招、云端 AI 教练免配置、整局复盘同步与 Pro 专业谱库已同步至您的桌面端与移动端。"
     );
 
     let Ok(mut conn) = pool.acquire().await else {
@@ -173,7 +173,7 @@ pub async fn notify_welcome_trial(
     let utc8_date = (ends_at + Duration::hours(8)).format("%Y-%m-%d");
     let title = format!("欢迎加入象棋X · 已为您准备 {days} 天 Pro 体验");
     let base_body = format!(
-        "本地棋盘、引擎分析与棋谱库永久免费使用。为了方便您体验多端云同步、AI 教练深度讲棋与专业谱库，已为您静默开启 {days} 天 Pro 体验（至 {utc8_date}），到期后自动恢复免费账号，绝不自动扣费。"
+        "本地棋盘、引擎分析与棋谱库永久免费使用。为了方便您体验多端云同步、手机/小程序免积分复盘支招、云端 AI 教练免配置与专业谱库，已为您静默开启 {days} 天 Pro 体验（至 {utc8_date}），到期后自动恢复免费账号，绝不自动扣费。"
     );
 
     let weapp_body = if has_bound_email {

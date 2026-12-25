@@ -94,6 +94,8 @@ pub struct CoachQuotaResponse {
     pub daily_limit: u32,
     pub used_today: u32,
     pub remaining_today: u32,
+    #[serde(default)]
+    pub credits_balance: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +116,10 @@ pub struct CoachReplyResponse {
     pub used_today: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_credit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits_balance: Option<i64>,
 }
 
 fn coach_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -129,6 +135,8 @@ fn coach_error(status: StatusCode, code: &str, message: impl Into<String>) -> Re
             message: Some(msg),
             used_today: None,
             daily_limit: None,
+            used_credit: None,
+            credits_balance: None,
         }),
     )
         .into_response()
@@ -182,6 +190,59 @@ fn sha256_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+async fn load_credit_balance(pool: &sqlx::PgPool, user_id: uuid::Uuid) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(balance, 0)::bigint FROM user_credit_wallets WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+async fn spend_one_credit(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    reason: &str,
+    ref_id: Option<&str>,
+) -> Result<Option<i64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let next_bal: Option<i64> = sqlx::query_scalar(
+        r#"
+        UPDATE user_credit_wallets
+        SET balance = balance - 1, updated_at = now()
+        WHERE user_id = $1 AND balance >= 1
+        RETURNING balance
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(new_bal) = next_bal else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO credit_ledger (user_id, delta, balance_after, reason, ref_id)
+        VALUES ($1, -1, $2, $3, $4)
+        "#,
+    )
+    .bind(user_id)
+    .bind(new_bal)
+    .bind(reason)
+    .bind(ref_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(new_bal))
+}
+
 pub async fn get_coach_quota(State(state): State<AppState>, auth: AuthUser) -> Response {
     let now = Utc::now();
     let eff = match load_effective_entitlement_pool(&state.db, auth.user_id, now).await {
@@ -214,6 +275,7 @@ pub async fn get_coach_quota(State(state): State<AppState>, auth: AuthUser) -> R
         .flatten()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
+    let credits_balance = load_credit_balance(&state.db, auth.user_id).await;
 
     (
         StatusCode::OK,
@@ -224,6 +286,7 @@ pub async fn get_coach_quota(State(state): State<AppState>, auth: AuthUser) -> R
             daily_limit,
             used_today,
             remaining_today: daily_limit.saturating_sub(used_today),
+            credits_balance,
         }),
     )
         .into_response()
@@ -594,21 +657,27 @@ async fn execute_coach_task(
                     message: None,
                     used_today: Some(used_today),
                     daily_limit: Some(daily_limit),
+                    used_credit: Some(false),
+                    credits_balance: None,
                 }),
             )
                 .into_response();
         }
     }
 
-    // 2. Per-user daily quota check
-    if daily_limit == 0 || used_today >= daily_limit {
-        return coach_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "quota_exceeded",
-            format!(
-                "今日云端 AI 教练体验次数已用完（{used_today}/{daily_limit}），明日自动重置，或升级 Pro 解锁更多次数"
-            ),
-        );
+    // 2. Per-user daily quota check (fallback to 1 AI compute credit when exhausted)
+    let needs_credit = daily_limit == 0 || used_today >= daily_limit;
+    if needs_credit {
+        let balance = load_credit_balance(&state.db, auth.user_id).await;
+        if balance < 1 {
+            return coach_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                format!(
+                    "今日云端 AI 教练额度已用完（{used_today}/{daily_limit}），明日自动重置；可升级 Pro、邀请好友获赠算力点，或在设置中切换自配 Key / 本地模型"
+                ),
+            );
+        }
     }
 
     // 3. Free-tier per-IP daily cap (prevents multi-account free-tier farming)
@@ -726,15 +795,33 @@ async fn execute_coach_task(
                 )
                 .await;
 
-                let next_used = state
-                    .ephemeral
-                    .incr_with_ttl(&user_day_key, COACH_DAILY_TTL_SEC)
-                    .await
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(used_today.saturating_add(1));
+                let (next_used, used_credit, credits_balance) = if needs_credit {
+                    match spend_one_credit(&state.db, auth.user_id, "cloud_coach_overage", None)
+                        .await
+                    {
+                        Ok(Some(new_bal)) => (used_today, true, Some(new_bal)),
+                        Ok(None) => (used_today, false, Some(0)),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = ?err,
+                                user_id = %auth.user_id,
+                                "failed to deduct AI compute credit for coach overage"
+                            );
+                            (used_today, false, None)
+                        }
+                    }
+                } else {
+                    let next = state
+                        .ephemeral
+                        .incr_with_ttl(&user_day_key, COACH_DAILY_TTL_SEC)
+                        .await
+                        .ok()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(used_today.saturating_add(1));
+                    (next, false, None)
+                };
 
-                if is_free {
+                if is_free && !needs_credit {
                     let ip = extract_client_ip(headers);
                     let ip_key = format!("coach:free_ip:{}:{}", sha256_hex(&ip), day);
                     let _ = state
@@ -759,6 +846,8 @@ async fn execute_coach_task(
                         message: None,
                         used_today: Some(next_used),
                         daily_limit: Some(daily_limit),
+                        used_credit: Some(used_credit),
+                        credits_balance,
                     }),
                 )
                     .into_response();
