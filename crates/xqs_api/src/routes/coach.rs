@@ -56,6 +56,7 @@ pub struct CoachHistoryMessage {
 #[serde(rename_all = "camelCase")]
 pub struct CoachMoveComparison {
     pub ply: Option<u32>,
+    pub played_side_zh: Option<String>,
     pub played: Option<String>,
     pub best: Option<String>,
     pub quality: Option<String>,
@@ -84,6 +85,7 @@ pub struct CoachExplainRequest {
     #[serde(default)]
     pub threats_zh: Vec<String>,
     pub move_comparison: Option<CoachMoveComparison>,
+    pub hypothetical_probe_zh: Option<String>,
     pub user_question: Option<String>,
     #[serde(default)]
     pub history: Vec<CoachHistoryMessage>,
@@ -476,6 +478,11 @@ pub async fn explain_position(
         .map(|s| sanitize_short(s, 96))
         .filter(|s| !s.is_empty())
         .collect();
+    let hypothetical_probe = req
+        .hypothetical_probe_zh
+        .as_deref()
+        .map(|s| sanitize_short(s, 700))
+        .filter(|s| !s.is_empty());
     let user_question = req
         .user_question
         .as_deref()
@@ -517,25 +524,34 @@ pub async fn explain_position(
             let ply_part = cmp
                 .ply
                 .map(|p| format!("第 {p} 手"))
-                .unwrap_or_else(|| "本手".to_string());
+                .unwrap_or_else(|| "上一手".to_string());
+            let played_side = cmp
+                .played_side_zh
+                .as_deref()
+                .map(|s| sanitize_short(s, 8))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "上一手行棋方".to_string());
             let loss_part = cmp
                 .loss_cp
                 .filter(|v| *v > 0)
                 .map(|v| format!("，失分约 {v} 分"))
                 .unwrap_or_default();
             cmp_desc = format!(
-                "复盘对比: {}实战「{}」（评级：{}{}），推荐正着「{}」\n",
+                "上一手复盘对比: {}由{}走「{}」（评级：{}{}），当时{}推荐正着为「{}」（注意当前已轮到{}行棋，切勿混淆上一手与当前轮走方）\n",
                 ply_part,
+                played_side,
                 played.as_deref().unwrap_or("未知"),
                 quality.as_deref().unwrap_or("未评级"),
                 loss_part,
-                best.as_deref().unwrap_or("无")
+                played_side,
+                best.as_deref().unwrap_or("无"),
+                side_to_move.as_deref().unwrap_or("对方")
             );
         }
     }
 
     let system_prompt = format!(
-        "你是一位专业中国象棋特级大师教练。请严格以「已验证局面证据」中的行棋方、对局阶段、子力、大子站位、威胁与引擎主变为准给出清晰、准确、无废话的中文讲解；严禁将开局说成残局，严禁编造未在证据中出现的着法或杀棋，严禁使用英文格子坐标（如 b7、e2），严禁讨论与象棋无关的话题。{}",
+        "你是一位专业中国象棋特级大师教练。请严格以「已验证局面证据」中的行棋方、对局阶段、子力、大子站位、威胁、假设着法规则推演与引擎主变为准给出清晰、准确、无废话的中文讲解；严禁将开局说成残局，严禁编造未在已验证合法着法/主变中出现的着法或杀棋（尤其是假设着法走后的对手应着，只能从已验证合法应着列表中选择），严禁使用英文格子坐标（如 b7、e2），严禁讨论与象棋无关的话题。{}",
         style_instruction(style)
     );
     let mut base_context = format!("当前局面 FEN: {fen}\n");
@@ -575,6 +591,9 @@ pub async fn explain_position(
     if !cmp_desc.is_empty() {
         base_context.push_str(&cmp_desc);
     }
+    if let Some(ref probe) = hypothetical_probe {
+        base_context.push_str(&format!("用户假设着法规则推演: {probe}\n"));
+    }
     if let Some(sc) = req.score_cp {
         base_context.push_str(&format!("当前局面引擎评分(红方视角): {:+} 分\n", sc));
     }
@@ -592,7 +611,7 @@ pub async fn explain_position(
 
     let cache_sig = if history.is_empty() {
         Some(format!(
-            "v3|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "v4|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             COACH_EXPLAIN_TASK,
             fen,
             phase_zh.as_deref().unwrap_or(""),
@@ -600,6 +619,7 @@ pub async fn explain_position(
             opening_name.as_deref().unwrap_or(""),
             style,
             cmp_desc,
+            hypothetical_probe.as_deref().unwrap_or(""),
             lines_desc,
             user_question.as_deref().unwrap_or("")
         ))
