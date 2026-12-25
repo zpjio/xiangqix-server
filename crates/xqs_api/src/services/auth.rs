@@ -26,6 +26,7 @@ use crate::state::AppState;
 
 const QR_TICKET_TTL_SEC: u64 = 120;
 const QR_POLL_WAIT_SEC: u64 = 25;
+const REFRESH_ROTATE_GRACE_TTL_SEC: u64 = 20;
 const EMAIL_OTP_TTL_SEC: u64 = 600;
 const EMAIL_COOLDOWN_SEC: u64 = 60;
 const EMAIL_MAX_ATTEMPTS: u32 = 5;
@@ -113,6 +114,16 @@ fn legacy_email_otp_key(email_hash: &str) -> String {
 
 fn qr_ticket_key(ticket_id: Uuid) -> String {
     format!("qr:ticket:{ticket_id}")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RefreshGraceEntry {
+    device_id: String,
+    pair: TokenPair,
+}
+
+fn refresh_grace_key(token_hash: &[u8]) -> String {
+    format!("auth:refresh_grace:{}", hex::encode(token_hash))
 }
 
 fn sanitize_device_id(raw: &str) -> Result<String, ApiError> {
@@ -1842,6 +1853,17 @@ pub async fn rotate_refresh_token(
 
     if revoked_at.is_some() {
         if revoke_reason.as_deref() == Some("rotated") {
+            let grace_key = refresh_grace_key(token_hash.as_slice());
+            if user_status == "active" {
+                if let Ok(Some(raw)) = state.ephemeral.get(&grace_key).await {
+                    if let Ok(entry) = serde_json::from_str::<RefreshGraceEntry>(&raw) {
+                        if entry.device_id == device_id {
+                            drop(tx);
+                            return Ok(entry.pair);
+                        }
+                    }
+                }
+            }
             sqlx::query(
                 "UPDATE sessions SET revoked_at = $2, revoke_reason = 'reuse_detected' WHERE family_id = $1 AND revoked_at IS NULL",
             )
@@ -1925,12 +1947,28 @@ pub async fn rotate_refresh_token(
         .sign_access_token(user_id, new_session_id, now.timestamp())
         .map_err(ApiError::internal)?;
 
-    Ok(TokenPair {
+    let pair = TokenPair {
         access_token,
         refresh_token: new_refresh,
         expires_in_sec: state.jwt.access_ttl_sec,
         token_type: "Bearer".to_string(),
-    })
+    };
+
+    if let Ok(serialized) = serde_json::to_string(&RefreshGraceEntry {
+        device_id: stored_device_id,
+        pair: pair.clone(),
+    }) {
+        let _ = state
+            .ephemeral
+            .set_ex(
+                &refresh_grace_key(token_hash.as_slice()),
+                &serialized,
+                REFRESH_ROTATE_GRACE_TTL_SEC,
+            )
+            .await;
+    }
+
+    Ok(pair)
 }
 
 pub async fn logout(
@@ -2387,5 +2425,32 @@ mod tests {
             Platform::DesktopMac,
             "桌面端 (zhang)"
         ));
+    }
+
+    #[test]
+    fn refresh_grace_key_and_entry_roundtrip() {
+        use super::{refresh_grace_key, RefreshGraceEntry};
+        use xq_sync_proto::TokenPair;
+
+        let hash = [0xab_u8; 32];
+        let key = refresh_grace_key(&hash);
+        assert!(key.starts_with("auth:refresh_grace:"));
+        assert_eq!(key.len(), "auth:refresh_grace:".len() + 64);
+
+        let entry = RefreshGraceEntry {
+            device_id: "dev_abc".to_string(),
+            pair: TokenPair {
+                access_token: "acc".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_in_sec: 3600,
+                token_type: "Bearer".to_string(),
+            },
+        };
+        let encoded = serde_json::to_string(&entry).unwrap();
+        let decoded: RefreshGraceEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.device_id, "dev_abc");
+        assert_eq!(decoded.pair.access_token, "acc");
+        assert_eq!(decoded.pair.refresh_token, "ref");
+        assert_eq!(decoded.pair.expires_in_sec, 3600);
     }
 }
