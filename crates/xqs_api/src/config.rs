@@ -101,6 +101,12 @@ pub struct Config {
     pub expose_openapi: bool,
     /// Cross-address ceiling for email OTP sends per rolling hour. Minimum 1.
     pub email_otp_global_hourly_cap: u64,
+    /// Optional store-review demo email (normalized lowercase). Active only when paired with `review_demo_otp`.
+    pub review_demo_email: Option<String>,
+    /// Fixed OTP code for `review_demo_email` (login purpose only; never applies to email bind).
+    pub review_demo_otp: Option<String>,
+    /// Optional Unix timestamp (seconds) after which the review demo OTP expires; `None` means no expiry.
+    pub review_demo_expires_at: Option<i64>,
     /// Gentle welcome Pro trial duration in days granted once to brand-new accounts (0 disables).
     pub welcome_trial_days: u32,
     pub features: MetaFeatureFlags,
@@ -160,6 +166,9 @@ impl Default for Config {
             trust_proxy: false,
             expose_openapi: true,
             email_otp_global_hourly_cap: 300,
+            review_demo_email: None,
+            review_demo_otp: None,
+            review_demo_expires_at: None,
             welcome_trial_days: 7,
             features: MetaFeatureFlags {
                 sync_enabled: true,
@@ -228,6 +237,10 @@ impl Config {
         if let Some(v) = env_u64("XQS_EMAIL_OTP_HOURLY_CAP") {
             cfg.email_otp_global_hourly_cap = v.max(1);
         }
+        cfg.review_demo_email =
+            env_non_empty("XQS_REVIEW_DEMO_EMAIL").map(|s| s.to_ascii_lowercase());
+        cfg.review_demo_otp = env_non_empty("XQS_REVIEW_DEMO_OTP");
+        cfg.review_demo_expires_at = env_i64("XQS_REVIEW_DEMO_EXPIRES_AT");
         if let Some(v) = env_u64("XQS_WELCOME_TRIAL_DAYS") {
             cfg.welcome_trial_days = u32::try_from(v.min(90)).unwrap_or(7);
         }
@@ -379,6 +392,26 @@ impl Config {
         cfg
     }
 
+    /// Returns the active fixed OTP for `normalized_email` when the store-review demo account
+    /// is configured, matches `normalized_email`, and has not expired at `now_ts` (Unix seconds).
+    pub fn active_review_demo_otp(&self, normalized_email: &str, now_ts: i64) -> Option<&str> {
+        let demo_email = self.review_demo_email.as_deref()?.trim();
+        let demo_otp = self.review_demo_otp.as_deref()?.trim();
+        if demo_email.is_empty() || demo_otp.len() < 6 {
+            return None;
+        }
+        if let Some(exp) = self.review_demo_expires_at {
+            if now_ts >= exp {
+                return None;
+            }
+        }
+        if normalized_email.eq_ignore_ascii_case(demo_email) {
+            Some(demo_otp)
+        } else {
+            None
+        }
+    }
+
     pub fn login_methods(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.features.weapp_login_enabled {
@@ -421,7 +454,7 @@ fn env_i64(key: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_cors_origins, DEFAULT_CORS_ORIGINS};
+    use super::{merge_cors_origins, Config, DEFAULT_CORS_ORIGINS};
 
     #[test]
     fn merge_cors_origins_preserves_defaults_and_dedups_extras() {
@@ -440,5 +473,30 @@ mod tests {
         assert_eq!(merged.len(), DEFAULT_CORS_ORIGINS.len() + 2);
         assert!(merged.iter().any(|o| o == "https://staging.xiangqix.com"));
         assert!(merged.iter().any(|o| o == "https://app.example.com"));
+    }
+
+    #[test]
+    fn active_review_demo_otp_validates_email_length_and_optional_expiry() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 1000), None);
+
+        cfg.review_demo_email = Some("Review@XiangqiX.com".to_string());
+        cfg.review_demo_otp = Some("12345".to_string());
+        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 1000), None);
+
+        cfg.review_demo_otp = Some("849201".to_string());
+        assert_eq!(
+            cfg.active_review_demo_otp("review@xiangqix.com", 1000),
+            Some("849201")
+        );
+        assert_eq!(cfg.active_review_demo_otp("other@xiangqix.com", 1000), None);
+
+        cfg.review_demo_expires_at = Some(2000);
+        assert_eq!(
+            cfg.active_review_demo_otp("review@xiangqix.com", 1999),
+            Some("849201")
+        );
+        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 2000), None);
+        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 2500), None);
     }
 }

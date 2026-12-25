@@ -7,20 +7,36 @@ use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use chrono::Utc;
 use serde::Deserialize;
+use serde_json::json;
 use utoipa::IntoParams;
 use uuid::Uuid;
 use xq_sync_proto::{
-    AuthResponse, EmailBindRequest, EmailSendRequest, EmailVerifyRequest, LogoutRequest,
-    OtpSendResponse, ProblemDetails, QrTicketConfirmRequest, QrTicketCreateRequest,
+    AuthResponse, EmailBindRequest, EmailOtpPurpose, EmailSendRequest, EmailVerifyRequest,
+    LogoutRequest, OtpSendResponse, ProblemDetails, QrTicketConfirmRequest, QrTicketCreateRequest,
     QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse, RefreshRequest,
     SmsSendRequest, SmsVerifyRequest, TokenPair, UserProfile, WeappLoginRequest,
 };
 
 use crate::error::ApiError;
 use crate::extractors::{AuthUser, OptionalAuthUser};
+use crate::jwt::sha256_hex;
 use crate::services::auth as auth_svc;
 use crate::state::AppState;
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase")]
@@ -195,6 +211,23 @@ pub async fn email_send(
     ClientPeer(peer): ClientPeer,
     Json(req): Json<EmailSendRequest>,
 ) -> Result<Json<OtpSendResponse>, ApiError> {
+    let purpose = req.purpose.unwrap_or(EmailOtpPurpose::Login);
+    let normalized_email = req.email.trim().to_ascii_lowercase();
+    // Store-review demo account: skip SMTP dispatch for Login purpose so review testing never bounces.
+    if purpose == EmailOtpPurpose::Login
+        && state.config.features.email_login_enabled
+        && state
+            .config
+            .active_review_demo_otp(&normalized_email, Utc::now().timestamp())
+            .is_some()
+    {
+        return Ok(Json(OtpSendResponse {
+            sent: true,
+            cooldown_sec: 60,
+            expires_in_sec: 600,
+        }));
+    }
+
     let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
     let resp = auth_svc::email_send(&state, &req.email, req.purpose, &client_ip).await?;
     Ok(Json(resp))
@@ -221,6 +254,31 @@ pub async fn email_verify(
     Json(req): Json<EmailVerifyRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
     let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let normalized_email = req.email.trim().to_ascii_lowercase();
+    // Store-review demo account: seed a short-lived login OTP record only when the fixed code matches.
+    // Strictly scoped to Login (never Bind), while preserving auth_svc's IP brute-force protection.
+    if state.config.features.email_login_enabled {
+        if let Some(demo_otp) = state
+            .config
+            .active_review_demo_otp(&normalized_email, Utc::now().timestamp())
+        {
+            if constant_time_eq_str(&sha256_hex(req.code.trim()), &sha256_hex(demo_otp)) {
+                let otp_key = format!("otp:email:login:{}", sha256_hex(&normalized_email));
+                let payload = json!({
+                    "code_hash": sha256_hex(demo_otp),
+                    "attempts": 0u32,
+                    "purpose": "login",
+                })
+                .to_string();
+                state
+                    .ephemeral
+                    .set_ex(&otp_key, &payload, 60)
+                    .await
+                    .map_err(ApiError::internal)?;
+            }
+        }
+    }
+
     let resp = auth_svc::email_verify(&state, req, &client_ip).await?;
     Ok(Json(resp))
 }
@@ -453,5 +511,12 @@ mod tests {
 
         let neither = headers_with(Some("nope"), Some("not-an-ip"));
         assert_eq!(extract_client_ip(&neither, true, None), "unknown");
+    }
+
+    #[test]
+    fn constant_time_eq_str_compares_exact_bytes() {
+        assert!(constant_time_eq_str("849201", "849201"));
+        assert!(!constant_time_eq_str("849201", "849202"));
+        assert!(!constant_time_eq_str("849201", "84920"));
     }
 }
