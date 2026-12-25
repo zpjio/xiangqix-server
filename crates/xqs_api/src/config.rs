@@ -478,11 +478,17 @@ mod tests {
     #[test]
     fn active_review_demo_otp_validates_email_length_and_optional_expiry() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 1000), None);
+        assert_eq!(
+            cfg.active_review_demo_otp("review@xiangqix.com", 1000),
+            None
+        );
 
         cfg.review_demo_email = Some("Review@XiangqiX.com".to_string());
         cfg.review_demo_otp = Some("12345".to_string());
-        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 1000), None);
+        assert_eq!(
+            cfg.active_review_demo_otp("review@xiangqix.com", 1000),
+            None
+        );
 
         cfg.review_demo_otp = Some("849201".to_string());
         assert_eq!(
@@ -496,7 +502,13 @@ mod tests {
             cfg.active_review_demo_otp("review@xiangqix.com", 1999),
             Some("849201")
         );
-        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 2000), None);
-        assert_eq!(cfg.active_review_demo_otp("review@xiangqix.com", 2500), None);
+        assert_eq!(
+            cfg.active_review_demo_otp("review@xiangqix.com", 2000),
+            None
+        );
+        assert_eq!(
+            cfg.active_review_demo_otp("review@xiangqix.com", 2500),
+            None
+        );
     }
 }

@@ -734,7 +734,11 @@
       "DownloadChannelDto": {
         "properties": {
           "cdnAuthConfigured": {
-            "description": "是否已配置 URL 鉴权密钥（不回显密钥明文）",
+            "description": "是否已配置 URL 鉴权主密钥 A（不回显密钥明文）",
+            "type": "boolean"
+          },
+          "cdnAuthKeyBConfigured": {
+            "description": "是否已配置 URL 鉴权备密钥 B（不回显密钥明文）",
             "type": "boolean"
           },
           "cdnBase": {
@@ -747,7 +751,8 @@
         "required": [
           "mode",
           "cdnBase",
-          "cdnAuthConfigured"
+          "cdnAuthConfigured",
+          "cdnAuthKeyBConfigured"
         ],
         "type": "object"
       },
