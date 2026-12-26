@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::ephemeral::EphemeralStore;
 use crate::jwt::JwtKeys;
+use crate::providers::apple::AppleAuthClient;
 use crate::providers::dolopay::DoloPayClient;
 use crate::providers::email::EmailSender;
 use crate::providers::oss::OssClient;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub ephemeral: Arc<dyn EphemeralStore>,
     pub jwt: Arc<JwtKeys>,
     pub wechat: Arc<WechatClient>,
+    pub apple: Arc<AppleAuthClient>,
     pub email: Arc<EmailSender>,
     pub dolopay: Arc<DoloPayClient>,
     pub vision: Arc<VisionClient>,

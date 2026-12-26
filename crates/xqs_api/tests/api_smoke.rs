@@ -22,6 +22,7 @@ use xq_sync_proto::{
 };
 use xqs_api::ephemeral::{EphemeralStore, MemoryStore};
 use xqs_api::jwt::{sha256_hex, JwtKeys};
+use xqs_api::providers::apple::AppleAuthClient;
 use xqs_api::providers::dolopay::DoloPayClient;
 use xqs_api::providers::email::EmailSender;
 use xqs_api::providers::wechat::WechatClient;
@@ -64,6 +65,7 @@ fn test_config(database_url: &str, allow_dev_auth: bool) -> Config {
         cfg.features.qr_weapp_login_enabled = true;
         cfg.features.email_login_enabled = true;
         cfg.features.email_bind_enabled = true;
+        cfg.features.apple_login_enabled = true;
     }
     cfg
 }
@@ -209,8 +211,10 @@ async fn v1_meta_exposes_protocol_and_flags() {
     assert!(meta.features.qr_weapp_login_enabled);
     assert!(meta.features.email_login_enabled);
     assert!(meta.features.email_bind_enabled);
+    assert!(meta.features.apple_login_enabled);
     assert!(!meta.features.sms_login_enabled);
     assert!(meta.login_methods.iter().any(|m| m == "email"));
+    assert!(meta.login_methods.iter().any(|m| m == "apple"));
 }
 
 #[tokio::test]
@@ -256,10 +260,12 @@ async fn openapi_json_contains_all_contract_paths() {
         "/v1/auth/qr/tickets/{id}/confirm",
         "/v1/auth/email/send",
         "/v1/auth/email/verify",
+        "/v1/auth/apple/login",
         "/v1/auth/refresh",
         "/v1/auth/logout",
         "/v1/me",
         "/v1/me/email/bind",
+        "/v1/me/apple/bind",
         "/v1/me/devices",
         "/v1/me/devices/{session_id}",
         "/v1/me/entitlements",
@@ -338,6 +344,67 @@ async fn sms_returns_503_when_disabled_and_redeem_requires_auth() {
     assert_eq!(st_redeem, StatusCode::UNAUTHORIZED);
     let p_redeem: ProblemDetails = serde_json::from_slice(&body_redeem).unwrap();
     assert_eq!(p_redeem.code, "missing_token");
+}
+
+#[tokio::test]
+async fn apple_login_guards_disabled_dev_token_and_auth() {
+    // 1. Disabled feature flag -> 503 apple_login_disabled
+    let app_disabled =
+        build_app(test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false)).unwrap();
+    let (st_dis, _, body_dis) = send_json(
+        &app_disabled,
+        Method::POST,
+        "/v1/auth/apple/login",
+        None,
+        Some(json!({
+            "identityToken": "dev_apple:test1",
+            "deviceId": "ios-test-1",
+            "deviceName": "iPhone · 象棋X App",
+            "platform": "ios",
+            "appVersion": "1.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(st_dis, StatusCode::SERVICE_UNAVAILABLE);
+    let prob_dis: ProblemDetails = serde_json::from_slice(&body_dis).unwrap();
+    assert_eq!(prob_dis.code, "apple_login_disabled");
+
+    // 2. Enabled flag but allow_dev_auth=false -> dev_apple: token rejected with 401
+    let mut cfg_prod = test_config("postgres://xqs:xqs@127.0.0.1:59999/xqs", false);
+    cfg_prod.features.apple_login_enabled = true;
+    let app_prod = build_app(cfg_prod).unwrap();
+    let (st_prod, _, body_prod) = send_json(
+        &app_prod,
+        Method::POST,
+        "/v1/auth/apple/login",
+        None,
+        Some(json!({
+            "identityToken": "dev_apple:test1",
+            "deviceId": "ios-test-1",
+            "deviceName": "iPhone · 象棋X App",
+            "platform": "ios",
+            "appVersion": "1.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(st_prod, StatusCode::UNAUTHORIZED);
+    let prob_prod: ProblemDetails = serde_json::from_slice(&body_prod).unwrap();
+    assert_eq!(prob_prod.code, "invalid_apple_token");
+
+    // 3. POST /v1/me/apple/bind requires Bearer auth
+    let (st_bind, _, body_bind) = send_json(
+        &app_prod,
+        Method::POST,
+        "/v1/me/apple/bind",
+        None,
+        Some(json!({
+            "identityToken": "dev_apple:bind1"
+        })),
+    )
+    .await;
+    assert_eq!(st_bind, StatusCode::UNAUTHORIZED);
+    let prob_bind: ProblemDetails = serde_json::from_slice(&body_bind).unwrap();
+    assert_eq!(prob_bind.code, "missing_token");
 }
 
 #[tokio::test]
@@ -1756,6 +1823,17 @@ async fn e2e_email_login_device_evict_and_delete_me() {
         cfg.wx_env_version.clone(),
         true,
     ));
+    let apple = Arc::new(
+        AppleAuthClient::new(
+            None,
+            None,
+            None,
+            cfg.apple_client_ids.clone(),
+            b"test-apple-secret-seed",
+            true,
+        )
+        .unwrap(),
+    );
     let email_sender = Arc::new(EmailSender::new(None, 465, None, None, None, true));
     let dolopay = Arc::new(DoloPayClient::new(None, None, None, None, None));
     let (qr_notify, _) = broadcast::channel(32);
@@ -1766,6 +1844,7 @@ async fn e2e_email_login_device_evict_and_delete_me() {
         ephemeral: ephemeral.clone(),
         jwt,
         wechat,
+        apple,
         email: email_sender,
         dolopay,
         vision: Arc::new(xqs_api::providers::vision::VisionClient::disabled()),
@@ -2122,6 +2201,225 @@ async fn e2e_email_login_device_evict_and_delete_me() {
     let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
         .bind(wx_uid)
         .bind(rereg_auth.user.user_id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires running Postgres instance (XQS_TEST_DATABASE_URL)"]
+async fn e2e_apple_login_bind_anti_split_replay_and_delete_revoke_roundtrip() {
+    let db_url = std::env::var("XQS_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://xqs:xqs@localhost:5432/xqs".to_string());
+    let pool = lazy_pg_pool(&db_url).unwrap();
+    run_migrations(&pool).await.unwrap();
+
+    let cfg = test_config(&db_url, true);
+    let ephemeral: Arc<dyn EphemeralStore> = Arc::new(MemoryStore::new());
+    let jwt = Arc::new(
+        JwtKeys::from_hex_seed(
+            cfg.jwt_private_key_hex.as_deref().unwrap(),
+            cfg.jwt_issuer.clone(),
+            cfg.access_ttl_sec,
+        )
+        .unwrap(),
+    );
+    let wechat = Arc::new(WechatClient::new(
+        None,
+        None,
+        cfg.wx_qr_page.clone(),
+        cfg.wx_env_version.clone(),
+        true,
+    ));
+    let apple = Arc::new(
+        AppleAuthClient::new(
+            None,
+            None,
+            None,
+            cfg.apple_client_ids.clone(),
+            b"test-apple-secret-seed",
+            true,
+        )
+        .unwrap(),
+    );
+    let email_sender = Arc::new(EmailSender::new(None, 465, None, None, None, true));
+    let dolopay = Arc::new(DoloPayClient::new(None, None, None, None, None));
+    let (qr_notify, _) = broadcast::channel(32);
+
+    let app = build_router(AppState {
+        config: cfg,
+        db: pool.clone(),
+        ephemeral: ephemeral.clone(),
+        jwt,
+        wechat,
+        apple,
+        email: email_sender,
+        dolopay,
+        vision: Arc::new(xqs_api::providers::vision::VisionClient::disabled()),
+        local_vision: Arc::new(xqs_api::providers::vision_local::LocalVisionEngine::disabled()),
+        oss: None,
+        oss_dist: None,
+        qr_notify,
+        openapi_json: openapi::openapi_value(),
+        download_channel: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+    });
+
+    let tag = &Uuid::new_v4().simple().to_string()[..10];
+
+    // 1. New Apple user with private relay email -> creates apple identity ONLY (not email).
+    let priv_token = format!("dev_apple:priv_{tag}|hide_{tag}@privaterelay.appleid.com|private");
+    let (st1, _, body1) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/apple/login",
+        None,
+        Some(json!({
+            "identityToken": priv_token,
+            "authorizationCode": format!("dev_apple_code:rt_{tag}"),
+            "deviceId": format!("ios_p_{tag}"),
+            "deviceName": "iPhone · 象棋X App",
+            "platform": "ios",
+            "appVersion": "1.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st1,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body1)
+    );
+    let priv_auth: AuthResponse = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(priv_auth.user.providers, vec!["apple".to_string()]);
+    assert!(priv_auth.user.masked_email.is_none());
+
+    let stored_secret: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT secret_ciphertext FROM identities WHERE user_id = $1 AND provider = 'apple'",
+    )
+    .bind(priv_auth.user.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stored_secret.as_deref().is_some_and(|b| !b.is_empty()));
+
+    // 2. Replaying the exact same identityToken is rejected.
+    let (st_replay, _, body_replay) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/apple/login",
+        None,
+        Some(json!({
+            "identityToken": priv_token,
+            "deviceId": format!("ios_p_{tag}"),
+            "deviceName": "iPhone · 象棋X App",
+            "platform": "ios",
+            "appVersion": "1.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        serde_json::from_slice::<ProblemDetails>(&body_replay)
+            .unwrap()
+            .code,
+        "apple_token_reused"
+    );
+
+    // 3. Existing email account + Apple login with verified real email -> auto-links to same user_id.
+    let existing_email = format!("apple_merge_{tag}@example.com");
+    let otp_key = format!("otp:email:login:{}", sha256_hex(&existing_email));
+    ephemeral
+        .set_ex(
+            &otp_key,
+            &json!({ "code_hash": sha256_hex("654321"), "attempts": 0, "purpose": "login" })
+                .to_string(),
+            600,
+        )
+        .await
+        .unwrap();
+    let (st_em, _, body_em) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/email/verify",
+        None,
+        Some(json!({
+            "email": existing_email,
+            "code": "654321",
+            "deviceId": format!("desk_{tag}"),
+            "deviceName": "Mac",
+            "platform": "desktop-mac",
+            "appVersion": "1.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(st_em, StatusCode::OK);
+    let email_auth: AuthResponse = serde_json::from_slice(&body_em).unwrap();
+
+    let merge_token = format!("dev_apple:merge_{tag}|{existing_email}|real");
+    let (st_merge, _, body_merge) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/apple/login",
+        None,
+        Some(json!({
+            "identityToken": merge_token,
+            "authorizationCode": format!("dev_apple_code:merge_{tag}"),
+            "deviceId": format!("ios_m_{tag}"),
+            "deviceName": "iPhone · 象棋X App",
+            "platform": "ios",
+            "appVersion": "1.0.1"
+        })),
+    )
+    .await;
+    assert_eq!(st_merge, StatusCode::OK);
+    let merged_auth: AuthResponse = serde_json::from_slice(&body_merge).unwrap();
+    assert_eq!(merged_auth.user.user_id, email_auth.user.user_id);
+    assert!(merged_auth.user.providers.contains(&"apple".to_string()));
+    assert!(merged_auth.user.providers.contains(&"email".to_string()));
+
+    // 4. Binding an already-bound Apple ID to another user returns 409 apple_already_bound.
+    let (st_conflict, _, body_conflict) = send_json(
+        &app,
+        Method::POST,
+        "/v1/me/apple/bind",
+        Some(&priv_auth.tokens.access_token),
+        Some(json!({
+            "identityToken": format!("dev_apple:merge_{tag}")
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<ProblemDetails>(&body_conflict)
+            .unwrap()
+            .code,
+        "apple_already_bound"
+    );
+
+    // 5. DELETE /v1/me on priv_auth revokes stored Apple token and deletes user.
+    let (st_del, _, body_del) = send_json(
+        &app,
+        Method::DELETE,
+        "/v1/me",
+        Some(&priv_auth.tokens.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+    let del_resp: DeleteAccountResponse = serde_json::from_slice(&body_del).unwrap();
+    assert!(del_resp.deleted);
+
+    let audit_detail: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE user_id = $1 AND action = 'account_deleted' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(priv_auth.user.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_detail["appleRevoked"], json!(true));
+
+    // Clean up remaining test user.
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(email_auth.user.user_id)
         .execute(&pool)
         .await;
 }

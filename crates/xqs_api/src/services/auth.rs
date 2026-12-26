@@ -12,15 +12,17 @@ use serde_json::json;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 use xq_sync_proto::{
-    validate_entity_id, AuthResponse, DeviceInfo, EmailOtpPurpose, EmailVerifyRequest,
-    LogoutRequest, OtpSendResponse, Platform, QrTicketConfirmRequest, QrTicketCreateRequest,
-    QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse, QrTicketStatus,
-    RefreshRequest, TokenPair, UpdateProfileRequest, UserProfile, WeappLoginRequest,
+    validate_entity_id, AppleBindRequest, AppleLoginRequest, AuthResponse, DeviceInfo,
+    EmailOtpPurpose, EmailVerifyRequest, LogoutRequest, OtpSendResponse, Platform,
+    QrTicketConfirmRequest, QrTicketCreateRequest, QrTicketCreateResponse, QrTicketPollResponse,
+    QrTicketPreviewResponse, QrTicketStatus, RefreshRequest, TokenPair, UpdateProfileRequest,
+    UserProfile, WeappLoginRequest,
 };
 
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::jwt::{generate_refresh_token, hash_refresh_token, sha256_hex, JwtKeys};
+use crate::providers::apple::AppleIdentityClaims;
 use crate::services::entitlements::{count_active_devices, load_effective_entitlement};
 use crate::state::AppState;
 
@@ -1809,6 +1811,381 @@ pub async fn bind_email(
     load_user_profile_pool(&state.db, user_id).await
 }
 
+fn build_apple_provider_meta(claims: &AppleIdentityClaims) -> serde_json::Value {
+    let email_mask = claims.email.as_deref().map(mask_email);
+    json!({
+        "aud": claims.aud,
+        "isPrivateEmail": claims.is_private_email,
+        "emailVerified": claims.email_verified,
+        "emailMask": email_mask,
+    })
+}
+
+async fn consume_apple_replay_guard(
+    state: &AppState,
+    identity_token: &str,
+    exp_sec: i64,
+) -> Result<(), ApiError> {
+    let key = format!("apple:idtok:{}", sha256_hex(identity_token.trim()));
+    let now_sec = Utc::now().timestamp();
+    let ttl_sec = u64::try_from((exp_sec - now_sec).clamp(60, 600)).unwrap_or(600);
+    let fresh = state
+        .ephemeral
+        .set_nx_ex(&key, "1", ttl_sec)
+        .await
+        .map_err(ApiError::internal)?;
+    if !fresh {
+        return Err(ApiError::unauthorized(
+            "apple_token_reused",
+            "Apple identity token has already been used; please sign in again",
+        ));
+    }
+    Ok(())
+}
+
+async fn exchange_and_encrypt_apple_secret(
+    state: &AppState,
+    authorization_code: Option<&str>,
+    client_id: &str,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(code) = authorization_code.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(refresh_token) = state
+        .apple
+        .exchange_authorization_code(code, client_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let encrypted = state
+        .apple
+        .encrypt_refresh_token(&refresh_token)
+        .map_err(ApiError::internal)?;
+    Ok(Some(encrypted))
+}
+
+async fn find_or_create_apple_user(
+    tx: &mut Transaction<'_, Postgres>,
+    claims: &AppleIdentityClaims,
+    requested_nickname: Option<&str>,
+    secret_ciphertext: Option<&[u8]>,
+) -> Result<(Uuid, bool), ApiError> {
+    let meta = build_apple_provider_meta(claims);
+
+    if let Some(row) = sqlx::query(
+        "SELECT user_id FROM identities WHERE provider = 'apple' AND provider_uid = $1 FOR UPDATE",
+    )
+    .bind(&claims.sub)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let user_id: Uuid = row.get("user_id");
+        sqlx::query(
+            r#"
+            UPDATE identities
+            SET last_used_at = now(),
+                provider_meta = $2,
+                secret_ciphertext = COALESCE($3, secret_ciphertext)
+            WHERE provider = 'apple' AND provider_uid = $1
+            "#,
+        )
+        .bind(&claims.sub)
+        .bind(&meta)
+        .bind(secret_ciphertext)
+        .execute(&mut **tx)
+        .await?;
+        return Ok((user_id, false));
+    }
+
+    // Cross-platform anti-split: when Apple provides a verified non-private email
+    // that matches an existing active account's verified email identity (and that
+    // account has no conflicting Apple ID), link this Apple ID seamlessly.
+    if claims.email_verified && !claims.is_private_email {
+        if let Some(ref real_email) = claims.email {
+            if let Ok(normalized) = normalize_email(real_email) {
+                let email_uid = sha256_hex(&normalized);
+                let matched_user: Option<Uuid> = sqlx::query_scalar(
+                    r#"
+                    SELECT i.user_id
+                    FROM identities i
+                    JOIN users u ON u.id = i.user_id
+                    WHERE i.provider = 'email'
+                      AND i.provider_uid = $1
+                      AND u.status = 'active'
+                    LIMIT 1
+                    FOR UPDATE OF i
+                    "#,
+                )
+                .bind(&email_uid)
+                .fetch_optional(&mut **tx)
+                .await?;
+
+                if let Some(existing_user_id) = matched_user {
+                    let already_has_apple: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM identities WHERE user_id = $1 AND provider = 'apple')",
+                    )
+                    .bind(existing_user_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+
+                    if !already_has_apple {
+                        sqlx::query(
+                            r#"
+                            INSERT INTO identities (user_id, provider, provider_uid, provider_meta, secret_ciphertext, last_used_at)
+                            VALUES ($1, 'apple', $2, $3, $4, now())
+                            "#,
+                        )
+                        .bind(existing_user_id)
+                        .bind(&claims.sub)
+                        .bind(&meta)
+                        .bind(secret_ciphertext)
+                        .execute(&mut **tx)
+                        .await?;
+                        return Ok((existing_user_id, false));
+                    }
+                }
+            }
+        }
+    }
+
+    let nickname = requested_nickname
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>())
+        .unwrap_or_else(|| default_nickname_for_seed(&claims.sub));
+
+    let user_id: Uuid = sqlx::query_scalar("INSERT INTO users (nickname) VALUES ($1) RETURNING id")
+        .bind(&nickname)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO identities (user_id, provider, provider_uid, provider_meta, secret_ciphertext, last_used_at)
+        VALUES ($1, 'apple', $2, $3, $4, now())
+        "#,
+    )
+    .bind(user_id)
+    .bind(&claims.sub)
+    .bind(&meta)
+    .bind(secret_ciphertext)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok((user_id, true))
+}
+
+pub async fn apple_login(
+    state: &AppState,
+    req: AppleLoginRequest,
+    client_ip: &str,
+) -> Result<AuthResponse, ApiError> {
+    if !state.config.features.apple_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "apple_login_disabled",
+            "Sign in with Apple is currently disabled",
+        ));
+    }
+
+    let device_id = sanitize_device_id(&req.device_id)?;
+    let claims = state
+        .apple
+        .verify_identity_token(&req.identity_token, req.nonce.as_deref())
+        .await?;
+    consume_apple_replay_guard(state, &req.identity_token, claims.exp).await?;
+
+    // Exchange authorization_code for Apple refresh_token BEFORE opening a DB transaction.
+    let secret_ciphertext =
+        exchange_and_encrypt_apple_secret(state, req.authorization_code.as_deref(), &claims.aud)
+            .await?;
+
+    let reg_ip_key = format!("rl:reg:ip:{}", sha256_hex(client_ip));
+    let reg_dev_key = format!("rl:reg:dev:{}", sha256_hex(&device_id));
+
+    let mut tx = state.db.begin().await?;
+    let (user_id, is_new_user) = find_or_create_apple_user(
+        &mut tx,
+        &claims,
+        req.nickname.as_deref(),
+        secret_ciphertext.as_deref(),
+    )
+    .await?;
+
+    if is_new_user {
+        let ip_cnt = state
+            .ephemeral
+            .get(&reg_ip_key)
+            .await
+            .map_err(ApiError::internal)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if ip_cnt >= REG_IP_DAILY_CAP {
+            return Err(ApiError::too_many_requests(
+                "reg_ip_rate_limited",
+                "当前网络今日注册账号过多，请 24 小时后再试",
+            ));
+        }
+        let dev_cnt = state
+            .ephemeral
+            .get(&reg_dev_key)
+            .await
+            .map_err(ApiError::internal)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if dev_cnt >= REG_DEVICE_DAILY_CAP {
+            return Err(ApiError::too_many_requests(
+                "reg_device_rate_limited",
+                "当前设备今日注册账号过多，请 24 小时后再试",
+            ));
+        }
+    }
+
+    let trial_ends_at =
+        if is_new_user && !device_already_claimed_trial_tx(&mut tx, &device_id).await? {
+            grant_welcome_trial_tx(&mut tx, user_id, state.config.welcome_trial_days).await?
+        } else {
+            None
+        };
+
+    let auth = issue_session(
+        &mut tx,
+        state.ephemeral.as_ref(),
+        &state.jwt,
+        &state.config,
+        user_id,
+        &device_id,
+        &req.device_name,
+        req.platform,
+        &req.app_version,
+        "apple",
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    if is_new_user {
+        let _ = state
+            .ephemeral
+            .incr_with_ttl(&reg_ip_key, REG_RL_TTL_SEC)
+            .await;
+        let _ = state
+            .ephemeral
+            .incr_with_ttl(&reg_dev_key, REG_RL_TTL_SEC)
+            .await;
+    }
+    if let Some(ends_at) = trial_ends_at {
+        crate::services::messages::notify_welcome_trial(
+            &state.db,
+            user_id,
+            ends_at,
+            state.config.welcome_trial_days,
+            false,
+        )
+        .await;
+    }
+
+    Ok(auth)
+}
+
+/// Bind an Apple ID identity to the currently authenticated user account.
+pub async fn bind_apple(
+    state: &AppState,
+    user_id: Uuid,
+    req: AppleBindRequest,
+) -> Result<UserProfile, ApiError> {
+    if !state.config.features.apple_login_enabled {
+        return Err(ApiError::service_unavailable(
+            "apple_login_disabled",
+            "Sign in with Apple is currently disabled",
+        ));
+    }
+
+    let claims = state
+        .apple
+        .verify_identity_token(&req.identity_token, req.nonce.as_deref())
+        .await?;
+    consume_apple_replay_guard(state, &req.identity_token, claims.exp).await?;
+
+    let secret_ciphertext =
+        exchange_and_encrypt_apple_secret(state, req.authorization_code.as_deref(), &claims.aud)
+            .await?;
+    let meta = build_apple_provider_meta(&claims);
+
+    let mut tx = state.db.begin().await?;
+
+    let existing_owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM identities WHERE provider = 'apple' AND provider_uid = $1 FOR UPDATE",
+    )
+    .bind(&claims.sub)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match existing_owner {
+        Some(uid) if uid == user_id => {
+            sqlx::query(
+                r#"
+                UPDATE identities
+                SET last_used_at = now(),
+                    provider_meta = $2,
+                    secret_ciphertext = COALESCE($3, secret_ciphertext)
+                WHERE provider = 'apple' AND provider_uid = $1
+                "#,
+            )
+            .bind(&claims.sub)
+            .bind(&meta)
+            .bind(secret_ciphertext.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+        Some(_) => {
+            return Err(ApiError::conflict(
+                "apple_already_bound",
+                "该 Apple ID 已绑定其他象棋X账号",
+            ));
+        }
+        None => {
+            let existing_for_user: Option<String> = sqlx::query_scalar(
+                "SELECT provider_uid FROM identities WHERE user_id = $1 AND provider = 'apple' LIMIT 1 FOR UPDATE",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if existing_for_user.is_some() {
+                return Err(ApiError::conflict(
+                    "account_already_has_apple",
+                    "当前账号已绑定其他 Apple ID",
+                ));
+            }
+
+            sqlx::query(
+                r#"
+                INSERT INTO identities (user_id, provider, provider_uid, provider_meta, secret_ciphertext, last_used_at)
+                VALUES ($1, 'apple', $2, $3, $4, now())
+                "#,
+            )
+            .bind(user_id)
+            .bind(&claims.sub)
+            .bind(&meta)
+            .bind(secret_ciphertext.as_deref())
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO audit_log (user_id, actor, action, detail) VALUES ($1, $2, 'bind_apple', $3)",
+            )
+            .bind(user_id)
+            .bind(format!("user:{user_id}"))
+            .bind(json!({ "aud": claims.aud }))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    load_user_profile_pool(&state.db, user_id).await
+}
+
 pub async fn rotate_refresh_token(
     state: &AppState,
     req: RefreshRequest,
@@ -2219,6 +2596,52 @@ pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<i64, ApiE
         ));
     }
 
+    // App Store Guideline 5.1.1(v): revoke any stored Sign in with Apple refresh_token
+    // BEFORE opening the destructive DB transaction (never hold row locks across network I/O).
+    let apple_identities = sqlx::query(
+        r#"
+        SELECT provider_meta, secret_ciphertext
+        FROM identities
+        WHERE user_id = $1 AND provider = 'apple'
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut apple_revoked: Option<bool> = None;
+    for row in &apple_identities {
+        let ciphertext: Option<Vec<u8>> = row.get("secret_ciphertext");
+        let Some(blob) = ciphertext.filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        let meta: serde_json::Value = row.get("provider_meta");
+        let client_id = meta
+            .get("aud")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| state.apple.default_client_id());
+        match state.apple.decrypt_refresh_token(&blob) {
+            Ok(refresh_token) => match state
+                .apple
+                .revoke_refresh_token(&refresh_token, client_id)
+                .await
+            {
+                Ok(ok) => {
+                    apple_revoked = Some(apple_revoked.unwrap_or(true) && ok);
+                }
+                Err(err) => {
+                    tracing::error!(user_id = %user_id, error = %err, "failed to revoke Sign in with Apple token during account deletion");
+                    apple_revoked = Some(false);
+                }
+            },
+            Err(err) => {
+                tracing::error!(user_id = %user_id, error = %err, "failed to decrypt Apple refresh token during account deletion");
+                apple_revoked = Some(false);
+            }
+        }
+    }
+
     let mut tx = state.db.begin().await?;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM users WHERE id = $1 FOR UPDATE")
@@ -2345,6 +2768,7 @@ pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<i64, ApiE
     .bind(json!({
         "deletedAt": deleted_at_ms,
         "retainedAnonymizedOrders": has_orders,
+        "appleRevoked": apple_revoked,
     }))
     .execute(&mut *tx)
     .await?;

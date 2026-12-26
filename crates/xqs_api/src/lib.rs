@@ -39,6 +39,7 @@ use tower_http::trace::TraceLayer;
 pub use config::Config;
 use ephemeral::build_ephemeral_store;
 use jwt::JwtKeys;
+use providers::apple::AppleAuthClient;
 use providers::dolopay::DoloPayClient;
 use providers::email::EmailSender;
 use providers::oss::OssClient;
@@ -80,6 +81,19 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         config.wx_env_version.clone(),
         config.allow_dev_auth,
     );
+    let apple_secret_seed = config
+        .jwt_private_key_hex
+        .as_deref()
+        .map(str::as_bytes)
+        .unwrap_or(b"xiangqix-ephemeral-dev-seed");
+    let apple = AppleAuthClient::new(
+        config.apple_team_id.clone(),
+        config.apple_key_id.clone(),
+        config.apple_private_key_p8.clone(),
+        config.apple_client_ids.clone(),
+        apple_secret_seed,
+        config.allow_dev_auth,
+    )?;
     let email = EmailSender::new(
         config.smtp_host.clone(),
         config.smtp_port,
@@ -156,6 +170,7 @@ pub fn build_app(config: Config) -> Result<Router, String> {
         ephemeral,
         jwt: Arc::new(jwt),
         wechat: Arc::new(wechat),
+        apple: Arc::new(apple),
         email: Arc::new(email),
         dolopay: Arc::new(dolopay),
         vision: Arc::new(vision),
@@ -204,6 +219,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/email/send", post(routes::auth::email_send))
         .route("/v1/auth/email/verify", post(routes::auth::email_verify))
         .route("/v1/me/email/bind", post(routes::auth::bind_email))
+        .route("/v1/auth/apple/login", post(routes::auth::apple_login))
+        .route("/v1/me/apple/bind", post(routes::auth::bind_apple))
         .route("/v1/auth/sms/send", post(routes::auth::sms_send))
         .route("/v1/auth/sms/verify", post(routes::auth::sms_verify))
         .route("/v1/auth/refresh", post(routes::auth::refresh))

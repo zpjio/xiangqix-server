@@ -39,6 +39,82 @@
         ],
         "type": "object"
       },
+      "AppleBindRequest": {
+        "description": "Bind an Apple ID identity to an already authenticated account (`POST /v1/me/apple/bind`).",
+        "properties": {
+          "authorizationCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "identityToken": {
+            "type": "string"
+          },
+          "nonce": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "identityToken"
+        ],
+        "type": "object"
+      },
+      "AppleLoginRequest": {
+        "description": "Native / Web Sign in with Apple login request (`POST /v1/auth/apple/login`).",
+        "properties": {
+          "agreedLegalVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "appVersion": {
+            "type": "string"
+          },
+          "authorizationCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "identityToken": {
+            "type": "string"
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nonce": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          }
+        },
+        "required": [
+          "identityToken",
+          "deviceId",
+          "deviceName",
+          "platform",
+          "appVersion"
+        ],
+        "type": "object"
+      },
       "AuthResponse": {
         "description": "Unified auth completion payload.",
         "properties": {
@@ -1273,6 +1349,10 @@
       "MetaFeatureFlags": {
         "description": "Remote feature switches exposed via `/v1/meta`.",
         "properties": {
+          "appleLoginEnabled": {
+            "description": "Enables native / web Sign in with Apple (`POST /v1/auth/apple/login`, `POST /v1/me/apple/bind`).",
+            "type": "boolean"
+          },
           "billingEnabled": {
             "description": "Enables self-service QR billing/renewal endpoints & UI (never shown inside WeChat Mini Program).",
             "type": "boolean"
@@ -3265,6 +3345,86 @@
         ]
       }
     },
+    "/v1/auth/apple/login": {
+      "post": {
+        "operationId": "apple_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppleLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthResponse"
+                }
+              }
+            },
+            "description": "Sign in with Apple session issued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Apple token invalid, expired, or replayed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Active device limit reached"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Registration rate limited"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Apple login disabled or upstream unavailable"
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
     "/v1/auth/device-evict-login": {
       "post": {
         "operationId": "device_evict_login",
@@ -4485,6 +4645,66 @@
               }
             },
             "description": "Unauthorized"
+          }
+        },
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/v1/me/apple/bind": {
+      "post": {
+        "operationId": "bind_apple",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppleBindRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            },
+            "description": "Apple ID bound to current authenticated account"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized or invalid Apple token"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Apple ID already bound to another account"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Apple login disabled or upstream unavailable"
           }
         },
         "tags": [

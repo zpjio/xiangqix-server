@@ -13,10 +13,11 @@ use serde_json::json;
 use utoipa::IntoParams;
 use uuid::Uuid;
 use xq_sync_proto::{
-    AuthResponse, EmailBindRequest, EmailOtpPurpose, EmailSendRequest, EmailVerifyRequest,
-    LogoutRequest, OtpSendResponse, ProblemDetails, QrTicketConfirmRequest, QrTicketCreateRequest,
-    QrTicketCreateResponse, QrTicketPollResponse, QrTicketPreviewResponse, RefreshRequest,
-    SmsSendRequest, SmsVerifyRequest, TokenPair, UserProfile, WeappLoginRequest,
+    AppleBindRequest, AppleLoginRequest, AuthResponse, EmailBindRequest, EmailOtpPurpose,
+    EmailSendRequest, EmailVerifyRequest, LogoutRequest, OtpSendResponse, ProblemDetails,
+    QrTicketConfirmRequest, QrTicketCreateRequest, QrTicketCreateResponse, QrTicketPollResponse,
+    QrTicketPreviewResponse, RefreshRequest, SmsSendRequest, SmsVerifyRequest, TokenPair,
+    UserProfile, WeappLoginRequest,
 };
 
 use crate::error::ApiError;
@@ -306,6 +307,52 @@ pub async fn bind_email(
     let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
     let profile =
         auth_svc::bind_email(&state, auth.user_id, &req.email, &req.code, &client_ip).await?;
+    Ok(Json(profile))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/auth/apple/login",
+    tag = "Auth",
+    request_body = AppleLoginRequest,
+    responses(
+        (status = 200, description = "Sign in with Apple session issued", body = AuthResponse),
+        (status = 400, description = "Invalid request", body = ProblemDetails),
+        (status = 401, description = "Apple token invalid, expired, or replayed", body = ProblemDetails),
+        (status = 409, description = "Active device limit reached", body = ProblemDetails),
+        (status = 429, description = "Registration rate limited", body = ProblemDetails),
+        (status = 503, description = "Apple login disabled or upstream unavailable", body = ProblemDetails)
+    )
+)]
+pub async fn apple_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ClientPeer(peer): ClientPeer,
+    Json(req): Json<AppleLoginRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let client_ip = extract_client_ip(&headers, state.config.trust_proxy, peer);
+    let auth = auth_svc::apple_login(&state, req, &client_ip).await?;
+    Ok(Json(auth))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/me/apple/bind",
+    tag = "Account",
+    request_body = AppleBindRequest,
+    responses(
+        (status = 200, description = "Apple ID bound to current authenticated account", body = UserProfile),
+        (status = 401, description = "Unauthorized or invalid Apple token", body = ProblemDetails),
+        (status = 409, description = "Apple ID already bound to another account", body = ProblemDetails),
+        (status = 503, description = "Apple login disabled or upstream unavailable", body = ProblemDetails)
+    )
+)]
+pub async fn bind_apple(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<AppleBindRequest>,
+) -> Result<Json<UserProfile>, ApiError> {
+    let profile = auth_svc::bind_apple(&state, auth.user_id, req).await?;
     Ok(Json(profile))
 }
 

@@ -78,6 +78,11 @@ pub struct Config {
     pub wx_qr_page: String,
     pub wx_env_version: String,
     pub weapp_subscribe: WeappSubscribeConfig,
+    /// Sign in with Apple configuration (dedicated Sign in with Apple .p8 key from developer.apple.com/account/resources/authkeys/list).
+    pub apple_team_id: Option<String>,
+    pub apple_key_id: Option<String>,
+    pub apple_private_key_p8: Option<String>,
+    pub apple_client_ids: Vec<String>,
     pub smtp_host: Option<String>,
     pub smtp_port: u16,
     pub smtp_user: Option<String>,
@@ -149,6 +154,10 @@ impl Default for Config {
             wx_qr_page: "pages/qr-confirm/index".to_string(),
             wx_env_version: "release".to_string(),
             weapp_subscribe: WeappSubscribeConfig::default(),
+            apple_team_id: None,
+            apple_key_id: None,
+            apple_private_key_p8: None,
+            apple_client_ids: vec!["com.xiangqix.app".to_string()],
             smtp_host: None,
             smtp_port: 465,
             smtp_user: None,
@@ -281,6 +290,30 @@ impl Config {
         }
         cfg.weapp_subscribe.challenge.time_key = env_non_empty("WX_SUB_CHALLENGE_TIME_KEY");
 
+        cfg.apple_team_id = env_non_empty("XQS_APPLE_TEAM_ID");
+        cfg.apple_key_id = env_non_empty("XQS_APPLE_KEY_ID");
+        cfg.apple_private_key_p8 = env_non_empty("XQS_APPLE_PRIVATE_KEY_P8").or_else(|| {
+            env_non_empty("XQS_APPLE_PRIVATE_KEY_PATH").and_then(|p| match std::fs::read_to_string(&p) {
+                Ok(content) if !content.trim().is_empty() => Some(content),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(path = %p, error = %err, "failed to read XQS_APPLE_PRIVATE_KEY_PATH");
+                    None
+                }
+            })
+        });
+        if let Some(raw_clients) = env_non_empty("XQS_APPLE_CLIENT_IDS") {
+            let parsed: Vec<String> = raw_clients
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if !parsed.is_empty() {
+                cfg.apple_client_ids = parsed;
+            }
+        }
+
         cfg.smtp_host = env_non_empty("XQS_SMTP_HOST");
         if let Some(p) = env_u64("XQS_SMTP_PORT") {
             if let Ok(port) = u16::try_from(p) {
@@ -318,6 +351,10 @@ impl Config {
         }
 
         let wx_configured = cfg.wx_appid.is_some() && cfg.wx_secret.is_some();
+        let apple_configured = cfg.apple_team_id.is_some()
+            && cfg.apple_key_id.is_some()
+            && cfg.apple_private_key_p8.is_some()
+            && !cfg.apple_client_ids.is_empty();
         let smtp_configured = cfg.smtp_host.is_some()
             && cfg.smtp_user.is_some()
             && cfg.smtp_pass.is_some()
@@ -364,6 +401,10 @@ impl Config {
             email_bind_enabled: env_bool(
                 "XQS_FLAG_EMAIL_BIND_ENABLED",
                 smtp_configured || cfg.allow_dev_auth,
+            ),
+            apple_login_enabled: env_bool(
+                "XQS_FLAG_APPLE_LOGIN_ENABLED",
+                apple_configured || cfg.allow_dev_auth,
             ),
             sms_login_enabled: env_bool("XQS_FLAG_SMS_LOGIN_ENABLED", false),
             redeem_ui_enabled: env_bool("XQS_FLAG_REDEEM_UI_ENABLED", false),
@@ -422,6 +463,9 @@ impl Config {
         }
         if self.features.email_login_enabled {
             out.push("email".to_string());
+        }
+        if self.features.apple_login_enabled {
+            out.push("apple".to_string());
         }
         if self.features.sms_login_enabled {
             out.push("sms".to_string());
