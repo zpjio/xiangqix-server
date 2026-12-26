@@ -5,6 +5,8 @@
 //! - 支持按分类过滤（默认 `installers` 仅统计 `dl/*` 真实安装包，排除 `dl/assets/*` 权重包及 `.sig`/`.json` 等元数据噪音）；
 //! - 补充独立 IP 数（UV）、今日/昨日对比、来源/通道分布（`bySource`）与按版本汇总（`byVersion`）。
 
+use std::collections::{BTreeMap, HashMap};
+
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
@@ -37,6 +39,7 @@ pub struct DownloadFileStatDto {
 pub struct DownloadDayStatDto {
     pub day: String,
     pub count: i64,
+    pub by_platform: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize)]
@@ -173,29 +176,40 @@ pub async fn admin_download_stats(
     let day_sql = format!(
         r#"
         SELECT to_char((created_at AT TIME ZONE 'Asia/Shanghai')::date, 'YYYY-MM-DD') AS day,
+               platform,
                count(*) AS cnt
         FROM download_events
         WHERE created_at >= $1 {cat_cond}
-        GROUP BY 1
-        ORDER BY 1
+        GROUP BY 1, 2
+        ORDER BY 1, 2
         "#
     );
     let day_rows = sqlx::query(&day_sql)
         .bind(window_start)
         .fetch_all(&state.db)
         .await?;
-    let day_map: std::collections::HashMap<String, i64> = day_rows
-        .into_iter()
-        .map(|r| (r.get::<String, _>("day"), r.get::<i64, _>("cnt")))
-        .collect();
+    let mut day_platform_map: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
+    for r in day_rows {
+        let day: String = r.get("day");
+        let platform: String = r.get("platform");
+        let cnt: i64 = r.get("cnt");
+        *day_platform_map
+            .entry(day)
+            .or_default()
+            .entry(platform)
+            .or_insert(0) += cnt;
+    }
     let mut by_day = Vec::with_capacity(days as usize);
     for i in (0..days).rev() {
         let day = (today_local - chrono::Duration::days(i))
             .format("%Y-%m-%d")
             .to_string();
+        let by_platform = day_platform_map.remove(&day).unwrap_or_default();
+        let count = by_platform.values().sum();
         by_day.push(DownloadDayStatDto {
-            count: day_map.get(&day).copied().unwrap_or(0),
             day,
+            count,
+            by_platform,
         });
     }
 
@@ -328,5 +342,22 @@ mod tests {
     #[test]
     fn all_filter_is_empty() {
         assert_eq!(category_filter_sql("all"), "");
+    }
+
+    #[test]
+    fn day_stat_dto_serializes_by_platform_camel_case() {
+        let mut by_platform = BTreeMap::new();
+        by_platform.insert("macos".to_string(), 3);
+        by_platform.insert("windows".to_string(), 2);
+        let dto = DownloadDayStatDto {
+            day: "2026-12-26".to_string(),
+            count: 5,
+            by_platform,
+        };
+        let v = serde_json::to_value(dto).unwrap();
+        assert_eq!(v["day"], "2026-12-26");
+        assert_eq!(v["count"], 5);
+        assert_eq!(v["byPlatform"]["macos"], 3);
+        assert_eq!(v["byPlatform"]["windows"], 2);
     }
 }

@@ -4470,6 +4470,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "可选：传 ecs 时跳过 CDN 302，强制走 ECS 内网代理直连",
+            "in": "query",
+            "name": "fallback",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

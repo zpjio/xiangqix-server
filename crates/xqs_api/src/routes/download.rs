@@ -4,16 +4,20 @@
 //! 再流式转发给客户端。这样 OSS 只产生内网下行流量（免费/极低），
 //! 公网下行流量走 ECS 公网带宽（通常更便宜或已包月）。
 
-use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream::StreamExt;
+use futures_util::stream::{Stream, StreamExt};
 use hmac::{Hmac, Mac};
+use serde::Deserialize;
 use sha2::Sha256;
 use xq_sync_proto::ProblemDetails;
 
@@ -23,8 +27,10 @@ use crate::routes::auth::{extract_client_ip, ClientPeer};
 use crate::routes::download_channel::{build_cdn_redirect, DownloadChannel};
 use crate::state::AppState;
 
-/// 同 IP+文件去重窗口（秒），与旧 Python 计数器口径一致。
-const DOWNLOAD_DEDUPE_TTL_SEC: u64 = 3;
+/// 同 IP+文件去重窗口（秒）：覆盖失败重试与 CDN 302 后的重复请求，合并为一次下载计数。
+const DOWNLOAD_DEDUPE_TTL_SEC: u64 = 600;
+/// 可选的回退通道请求头：`X-Download-Fallback: ecs` 时跳过 CDN 302，走 ECS 直连流式。
+const DOWNLOAD_FALLBACK_HEADER: &str = "x-download-fallback";
 /// 单 IP 每分钟最大下载请求数（防止恶意刷统计与带宽滥用）。
 const DOWNLOAD_RATE_LIMIT_PER_MIN: i64 = 120;
 const DOWNLOAD_RATE_LIMIT_WINDOW_SEC: u64 = 60;
@@ -43,6 +49,28 @@ const ALLOWED_KEY_PREFIXES: &[&str] = &["dl/", "xqnn/", "models/", "assets/"];
 /// 与 `version.json` 一样放在 OSS 桶根，必须经代理可读，否则一键更新 400。
 const ALLOWED_EXACT_KEYS: &[&str] = &["version.json", "latest.json"];
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DownloadQuery {
+    /// 可选：传 `ecs` 时跳过 CDN 302，强制走 ECS 内网代理直连（供客户端失败回退使用）。
+    pub fallback: Option<String>,
+}
+
+fn wants_ecs_fallback(query: &DownloadQuery, headers: &HeaderMap) -> bool {
+    let query_ecs = query
+        .fallback
+        .as_deref()
+        .map(|v| v.trim().eq_ignore_ascii_case("ecs"))
+        .unwrap_or(false);
+    if query_ecs {
+        return true;
+    }
+    headers
+        .get(DOWNLOAD_FALLBACK_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().eq_ignore_ascii_case("ecs"))
+        .unwrap_or(false)
+}
+
 /// 下载单个 OSS 对象：`GET|HEAD /v1/download/{*key}`。
 ///
 /// `key` 是对象在 bucket 中的完整路径（不含 bucket 名），如
@@ -52,11 +80,18 @@ const ALLOWED_EXACT_KEYS: &[&str] = &["version.json", "latest.json"];
     get,
     path = "/v1/download/{key}",
     tag = "Download",
-    params((
-        "key" = String,
-        Path,
-        description = "OSS object key（不含 bucket），如 dl/1.2.3/XiangqiX-1.2.3-universal.dmg"
-    )),
+    params(
+        (
+            "key" = String,
+            Path,
+            description = "OSS object key（不含 bucket），如 dl/1.2.3/XiangqiX-1.2.3-universal.dmg"
+        ),
+        (
+            "fallback" = Option<String>,
+            Query,
+            description = "可选：传 ecs 时跳过 CDN 302，强制走 ECS 内网代理直连"
+        )
+    ),
     responses(
         (status = 200, description = "安装包字节流"),
         (status = 206, description = "Range 部分内容（断点续传）"),
@@ -71,6 +106,7 @@ pub async fn download_file(
     method: Method,
     headers: HeaderMap,
     ClientPeer(peer): ClientPeer,
+    Query(query): Query<DownloadQuery>,
     AxumPath(key): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     // 1. 路径安全校验（含前缀白名单）
@@ -95,8 +131,10 @@ pub async fn download_file(
     }
 
     // 1.5 下载通道切换：cdn 模式命中白名单则 302 跳 CDN（HEAD 同样跳，让预检也落到 CDN）。
+    //     若客户端显式请求回退 ECS（?fallback=ecs 或 X-Download-Fallback: ecs），跳过 CDN 302。
+    let ecs_fallback = wants_ecs_fallback(&query, &headers);
     let channel = DownloadChannel::load(&state).await;
-    if channel.cdn_enabled() && channel.validate_redirect_target(&key).is_some() {
+    if !ecs_fallback && channel.cdn_enabled() && channel.validate_redirect_target(&key).is_some() {
         // 若配置了 OSS 内网客户端，先走缓存/HEAD 确认对象存在，防止伪造路径污染统计
         if let Some(oss) = state.oss.as_ref() {
             if !verify_cdn_object_exists(&state, oss, &key).await? {
@@ -106,8 +144,9 @@ pub async fn download_file(
                 ));
             }
         }
+        tracing::info!(oss_key = %key, method = %method, mode = "cdn", "download redirect");
         if method == Method::GET {
-            // cdn 跳转也记一次（source=cdn），通道用量可与 ecs 比对
+            // cdn 跳转也记一次（source=cdn），10 分钟窗口去重，通道用量可与 ecs 比对
             record_download_event_cdn(state.clone(), key.clone(), &headers, ip_hash);
         }
         return build_cdn_redirect(&channel, &key);
@@ -182,15 +221,13 @@ pub async fn download_file(
         }
     }
 
-    // 4.5 下载统计：仅 GET 且回源 200 记一次（HEAD 预检与 206 断点续传不重复计数），
-    //     异步落库，不阻塞流式转发。
-    if method == Method::GET && oss_status == StatusCode::OK {
-        record_download_event(state.clone(), key.clone(), &headers, ip_hash);
-    }
-
     // 5. 构造客户端响应头（透传 OSS 元信息）
     let source_headers = oss_resp.headers();
     let content_length = source_headers.get(CONTENT_LENGTH).cloned();
+    let expected_len = content_length
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
     let last_modified = source_headers.get(LAST_MODIFIED).cloned();
     let etag = source_headers.get(ETAG).cloned();
     let accept_ranges = source_headers.get(ACCEPT_RANGES).cloned();
@@ -236,11 +273,41 @@ pub async fn download_file(
         return Ok((oss_status, out_headers, Body::empty()).into_response());
     }
 
-    let stream = oss_resp.bytes_stream().map(|r| match r {
-        Ok(bytes) => Ok(bytes),
-        Err(e) => Err(std::io::Error::other(format!("oss stream read error: {e}"))),
-    });
-    let body = Body::from_stream(stream);
+    tracing::info!(
+        oss_key = %key,
+        method = %method,
+        mode = "ecs",
+        fallback = ecs_fallback,
+        status = oss_status.as_u16(),
+        content_length = expected_len,
+        "download stream start"
+    );
+
+    // 4.5 下载统计：仅 GET 且回源 200，并且流完整传输结束（未出错且达到 Content-Length）
+    //     后才记一次，避免中断/失败下载污染统计。HEAD 预检与 206 断点续传不重复计数。
+    let on_complete: Option<Box<dyn FnOnce() + Send>> = if oss_status == StatusCode::OK {
+        let ua = headers
+            .get(USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(256).collect::<String>());
+        let referer = headers
+            .get(REFERER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let state_cb = state.clone();
+        let key_cb = key.clone();
+        Some(Box::new(move || {
+            record_download_event(state_cb, key_cb, ua, referer, ip_hash);
+        }))
+    } else {
+        None
+    };
+
+    let raw_stream = oss_resp
+        .bytes_stream()
+        .map(|r| r.map_err(|e| std::io::Error::other(format!("oss stream read error: {e}"))));
+    let tracked = DownloadTrackingStream::new(Box::pin(raw_stream), key, expected_len, on_complete);
+    let body = Body::from_stream(tracked);
 
     Ok((oss_status, out_headers, body).into_response())
 }
@@ -397,22 +464,109 @@ fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// 异步记录一次下载事件：3 秒同 IP+文件去重（EphemeralStore SETNX EX），
-/// 写入失败仅 warn，不影响下载。隐私：IP 只存 sha256 哈希，不落明文。
-fn record_download_event(state: AppState, key: String, headers: &HeaderMap, ip_hash: String) {
-    let ua = headers
-        .get(USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.chars().take(256).collect::<String>());
-    let referer = headers
-        .get(REFERER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+type TrackedInnerStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
+/// 包装 OSS 转发流：仅在流无错误到达 EOF 且满足 expected_len 时触发 `on_complete`，
+/// 中断或读取出错时记录 warn 日志且不计数。
+struct DownloadTrackingStream {
+    inner: TrackedInnerStream,
+    oss_key: String,
+    bytes_sent: u64,
+    expected_len: Option<u64>,
+    had_error: bool,
+    finished: bool,
+    on_complete: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl DownloadTrackingStream {
+    fn new(
+        inner: TrackedInnerStream,
+        oss_key: String,
+        expected_len: Option<u64>,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        Self {
+            inner,
+            oss_key,
+            bytes_sent: 0,
+            expected_len,
+            had_error: false,
+            finished: false,
+            on_complete,
+        }
+    }
+}
+
+impl Stream for DownloadTrackingStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                this.bytes_sent = this.bytes_sent.saturating_add(bytes.len() as u64);
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.had_error = true;
+                tracing::warn!(
+                    oss_key = %this.oss_key,
+                    bytes_sent = this.bytes_sent,
+                    expected_len = this.expected_len,
+                    error = %err,
+                    "download stream read error"
+                );
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.finished = true;
+                let complete =
+                    !this.had_error && this.expected_len.is_none_or(|exp| this.bytes_sent >= exp);
+                if complete {
+                    if let Some(cb) = this.on_complete.take() {
+                        cb();
+                    }
+                } else if !this.had_error {
+                    tracing::warn!(
+                        oss_key = %this.oss_key,
+                        bytes_sent = this.bytes_sent,
+                        expected_len = this.expected_len,
+                        "download stream ended before expected content length"
+                    );
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for DownloadTrackingStream {
+    fn drop(&mut self) {
+        if !self.finished && !self.had_error {
+            tracing::warn!(
+                oss_key = %self.oss_key,
+                bytes_sent = self.bytes_sent,
+                expected_len = self.expected_len,
+                "download stream aborted before completion"
+            );
+        }
+    }
+}
+
+/// 异步记录一次下载事件：10 分钟同 IP+文件去重（EphemeralStore SETNX EX），
+/// 写入失败仅 warn，不影响下载。隐私：IP 只存 sha256 哈希，不落明文。
+fn record_download_event(
+    state: AppState,
+    key: String,
+    ua: Option<String>,
+    referer: Option<String>,
+    ip_hash: String,
+) {
     let platform = infer_platform(ua.as_deref(), &key);
     let source = infer_source(ua.as_deref(), referer.as_deref());
 
-    record_download_event_with_source(state, key, headers, ip_hash, platform, source);
+    record_download_event_with_source(state, key, ua, ip_hash, platform, source);
 }
 
 /// cdn 302 跳转时也记一次事件，source 固定为 `cdn`，便于比对两通道实际用量。
@@ -422,24 +576,19 @@ fn record_download_event_cdn(state: AppState, key: String, headers: &HeaderMap, 
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(256).collect::<String>());
     let platform = infer_platform(ua.as_deref(), &key);
-    record_download_event_with_source(state, key, headers, ip_hash, platform, "cdn");
+    record_download_event_with_source(state, key, ua, ip_hash, platform, "cdn");
 }
 
 fn record_download_event_with_source(
     state: AppState,
     key: String,
-    headers: &HeaderMap,
+    ua: Option<String>,
     ip_hash: String,
     platform: &'static str,
     source: &'static str,
 ) {
-    let ua = headers
-        .get(USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.chars().take(256).collect::<String>());
-
     tokio::spawn(async move {
-        // 同 IP+文件 3 秒窗口去重；存储故障时放行记录（统计可用性优先于严格去重）
+        // 同 IP+文件 10 分钟窗口去重；存储故障时放行记录（统计可用性优先于严格去重）
         let dedupe_key = download_dedupe_key(&ip_hash, &key);
         if !acquire_download_slot(state.ephemeral.as_ref(), &dedupe_key).await {
             return;
@@ -469,7 +618,7 @@ fn download_dedupe_key(ip_hash: &str, file_key: &str) -> String {
     format!("dl:dedupe:{ip_hash}:{file_key}")
 }
 
-/// 抢占 3 秒去重窗口：首次调用放行，窗口内重复调用丢弃。
+/// 抢占 10 分钟去重窗口：首次调用放行，窗口内重复调用丢弃。
 /// EphemeralStore 故障时返回 true（宁可多记一条，不可丢统计）。
 async fn acquire_download_slot(store: &dyn EphemeralStore, dedupe_key: &str) -> bool {
     match store
@@ -515,10 +664,13 @@ fn infer_platform(ua: Option<&str>, key: &str) -> &'static str {
     "other"
 }
 
-/// 下载来源：桌面端 UA 前缀标识；官网 Referer；其余为直链 other。
+/// 下载来源：桌面端 UA 前缀标识（含 tauri-plugin-updater）；官网 Referer；其余为直链 other。
 fn infer_source(ua: Option<&str>, referer: Option<&str>) -> &'static str {
     if ua
-        .map(|u| u.to_ascii_lowercase().starts_with("xiangqix-desktop"))
+        .map(|u| {
+            let lc = u.to_ascii_lowercase();
+            lc.starts_with("xiangqix-desktop") || lc.starts_with("tauri-plugin-updater")
+        })
         .unwrap_or(false)
     {
         return "desktop";
@@ -772,10 +924,124 @@ mod tests {
             "desktop"
         );
         assert_eq!(
+            infer_source(Some("tauri-plugin-updater/2.14.1"), None),
+            "desktop"
+        );
+        assert_eq!(
             infer_source(Some("Mozilla/5.0"), Some("https://xiangqix.com/?x=1")),
             "website"
         );
         assert_eq!(infer_source(None, None), "other");
         assert_eq!(infer_source(Some("curl/8.0"), None), "other");
+    }
+
+    #[test]
+    fn wants_ecs_fallback_checks_query_and_header() {
+        let empty = HeaderMap::new();
+        assert!(!wants_ecs_fallback(&DownloadQuery::default(), &empty));
+        assert!(!wants_ecs_fallback(
+            &DownloadQuery {
+                fallback: Some("cdn".to_string())
+            },
+            &empty
+        ));
+        assert!(wants_ecs_fallback(
+            &DownloadQuery {
+                fallback: Some("ecs".to_string())
+            },
+            &empty
+        ));
+        assert!(wants_ecs_fallback(
+            &DownloadQuery {
+                fallback: Some("ECS".to_string())
+            },
+            &empty
+        ));
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(DOWNLOAD_FALLBACK_HEADER, HeaderValue::from_static("EcS"));
+        assert!(wants_ecs_fallback(&DownloadQuery::default(), &hdrs));
+    }
+
+    #[tokio::test]
+    async fn tracking_stream_records_only_on_complete_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. 完整流达到 expected_len，触发一次回调
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let s = futures_util::stream::iter(vec![
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ]);
+        let mut tracked = DownloadTrackingStream::new(
+            Box::pin(s),
+            "dl/2.1.1/X.app.tar.gz".to_string(),
+            Some(11),
+            Some(Box::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        while let Some(item) = tracked.next().await {
+            assert!(item.is_ok());
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // 2. 提前 drop（未读到 EOF），不触发回调
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let s = futures_util::stream::iter(vec![
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ]);
+        let mut tracked = DownloadTrackingStream::new(
+            Box::pin(s),
+            "dl/2.1.1/X.app.tar.gz".to_string(),
+            Some(11),
+            Some(Box::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        assert!(tracked.next().await.unwrap().is_ok());
+        drop(tracked);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        // 3. 流中出现错误，不触发回调
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let s = futures_util::stream::iter(vec![
+            Ok(Bytes::from_static(b"hello")),
+            Err(std::io::Error::other("reset")),
+        ]);
+        let mut tracked = DownloadTrackingStream::new(
+            Box::pin(s),
+            "dl/2.1.1/X.app.tar.gz".to_string(),
+            Some(5),
+            Some(Box::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        assert!(tracked.next().await.unwrap().is_ok());
+        assert!(tracked.next().await.unwrap().is_err());
+        assert!(tracked.next().await.is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        // 4. EOF 但字节数小于 Content-Length（截断），不触发回调
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let s = futures_util::stream::iter(vec![Ok(Bytes::from_static(b"short"))]);
+        let mut tracked = DownloadTrackingStream::new(
+            Box::pin(s),
+            "dl/2.1.1/X.app.tar.gz".to_string(),
+            Some(100),
+            Some(Box::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        while let Some(item) = tracked.next().await {
+            assert!(item.is_ok());
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 }
